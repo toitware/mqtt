@@ -1349,5 +1349,9 @@ class FullClient:
     critical-do:
       state_ = STATE-CLOSED_
       if reconnection-strategy_: reconnection-strategy_.close
-      connection_.close
+      // Without a connection (when $connect was never called, or failed
+      //   before the connection was established), nothing else owns the
+      //   transport, so close it directly.
+      if connection_: connection_.close
+      else: transport_.close
       if not handling-latch_.has-value: handling-latch_.set false
