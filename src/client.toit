@@ -57,6 +57,9 @@ class Client:
 
   /**
   Variant of $(constructor --host) that supports TLS.
+
+  See $(TcpTransport.tls --host) for the $root-certificates, $server-name,
+    $certificate, and $tls arguments.
   */
   constructor.tls
       --host /string
@@ -65,12 +68,13 @@ class Client:
       --root-certificates /List = []
       --server-name /string? = null
       --certificate /tls.Certificate? = null
+      --tls /TlsWrapper = (SdkTlsWrapper --certificate=certificate --root-certificates=root-certificates)
       --logger /log.Logger = log.default
       --routes /Map = {:}:
+    TcpTransport.check-tls-arguments_ tls --certificate=certificate --root-certificates=root-certificates
     transport := TcpTransport.tls --host=host --port=port --net-open=net-open
-          --root-certificates=root-certificates
           --server-name=server-name
-          --certificate=certificate
+          --tls=tls
     return Client --transport=transport --logger=logger --routes=routes
 
   /**
