@@ -12,6 +12,56 @@ import .broker
 import .transport
 import .packets
 
+/**
+A TLS implementation for $TcpTransport.
+
+By default, TLS transports use the SDK's `tls` library. Give an
+  implementation of this interface to use a different TLS implementation,
+  for example one written in Toit, which also works with firmware built
+  without the SDK's native TLS support.
+
+The TLS implementation is responsible for verifying the server's
+  certificate.
+*/
+interface TlsWrapper:
+  /**
+  Wraps the connected TCP $socket in a TLS client connection.
+
+  The $server-name is the name the server's certificate must be valid for.
+    It should also be sent in the server name indication (SNI) extension.
+
+  The returned socket may perform the TLS handshake lazily, on its first
+    read or write.
+  */
+  wrap socket/tcp.Socket --server-name/string -> tcp.Socket
+
+/**
+A $TlsWrapper that uses the SDK's `tls` library.
+
+This is the default TLS implementation of TLS transports.
+*/
+class SdkTlsWrapper implements TlsWrapper:
+  certificate_/tls.Certificate?
+  root-certificates_/List
+
+  /**
+  Constructs a TLS implementation that uses the SDK's `tls` library.
+
+  The $certificate is for the rare case where the client authenticates itself.
+
+  The $root-certificates are used in addition to the installed root
+    certificates to verify the server's certificate.
+  */
+  constructor --certificate/tls.Certificate?=null --root-certificates/List=[]:
+    certificate_ = certificate
+    root-certificates_ = root-certificates
+
+  wrap socket/tcp.Socket --server-name/string -> tcp.Socket:
+    return tls.Socket.client socket
+        --server-name=server-name
+        --certificate=certificate_
+        --root-certificates=root-certificates_
+
 
 /**
 A transport for backing an MQTT client with TCP or TLS/TCP.
@@ -37,20 +87,39 @@ class TcpTransport implements Transport BrokerTransport:
   constructor.tls network/net.Interface --host/string --port/int=8883
       --root-certificates/List=[]
       --server-name/string?=null
-      --certificate/tls.Certificate?=null:
+      --certificate/tls.Certificate?=null
+      --tls/TlsWrapper=(SdkTlsWrapper --certificate=certificate --root-certificates=root-certificates):
+    check-tls-arguments_ tls --certificate=certificate --root-certificates=root-certificates
     return ReconnectingTlsTransport_ network --net-open=null --host=host --port=port
-      --root-certificates=root-certificates
       --server-name=server-name
-      --certificate=certificate
+      --tls=tls
 
+  /**
+  Constructs a transport that connects to the given $host:$port over TLS.
+
+  The connection uses the SDK's `tls` library ($SdkTlsWrapper) with the given
+    $certificate and $root-certificates, unless a different $tls
+    implementation is given. A $tls implementation can't be combined with
+    a $certificate or $root-certificates. Programs that give a $tls
+    implementation don't contain the SDK's TLS code (when compiled with
+    `-O2`).
+
+  The $server-name is the name the server's certificate must be valid for.
+    It defaults to the $host.
+  */
   constructor.tls --host/string --port/int=8883 --net-open/Lambda=(:: net.open)
       --root-certificates/List=[]
       --server-name/string?=null
-      --certificate/tls.Certificate?=null:
+      --certificate/tls.Certificate?=null
+      --tls/TlsWrapper=(SdkTlsWrapper --certificate=certificate --root-certificates=root-certificates):
+    check-tls-arguments_ tls --certificate=certificate --root-certificates=root-certificates
     return ReconnectingTlsTransport_ null --net-open=net-open --host=host --port=port
-      --root-certificates=root-certificates
       --server-name=server-name
-      --certificate=certificate
+      --tls=tls
+
+  static check-tls-arguments_ wrapper/TlsWrapper --certificate/tls.Certificate? --root-certificates/List -> none:
+    if wrapper is not SdkTlsWrapper and (certificate or not root-certificates.is-empty):
+      throw "INVALID_ARGUMENT"
 
   constructor.from-subclass_:
 
@@ -150,23 +219,16 @@ class ReconnectingTransport_ extends TcpTransport:
       network.close
 
 class ReconnectingTlsTransport_ extends ReconnectingTransport_:
-  certificate_ /tls.Certificate?
   server-name_ /string?
-  root-certificates_ /List
+  tls_ /TlsWrapper
 
   constructor network/net.Interface? --net-open/Lambda? --host/string --port/int
-      --root-certificates/List=[]
-      --server-name/string?=null
-      --certificate/tls.Certificate?=null:
-    root-certificates_ = root-certificates
+      --server-name/string?
+      --tls/TlsWrapper:
     server-name_ = server-name
-    certificate_ = certificate
+    tls_ = tls
     super network --net-open=net-open --host=host --port=port
 
   new-connection_ -> tcp.Socket:
     socket := network_.tcp-connect host_ port_
-    socket = tls.Socket.client socket
-      --server-name=server-name_ or host_
-      --certificate=certificate_
-      --root-certificates=root-certificates_
-    return socket
+    return tls_.wrap socket --server-name=(server-name_ or host_)
