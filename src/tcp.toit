@@ -31,7 +31,8 @@ interface TlsWrapper:
     It should also be sent in the server name indication (SNI) extension.
 
   The returned socket may perform the TLS handshake lazily, on its first
-    read or write.
+    read or write. On success it owns the underlying socket. If wrapping
+    throws, the transport closes the underlying socket.
   */
   wrap socket/tcp.Socket --server-name/string -> tcp.Socket
 
@@ -49,8 +50,8 @@ class SdkTlsWrapper implements TlsWrapper:
 
   The $certificate is for the rare case where the client authenticates itself.
 
-  The $root-certificates are used in addition to the installed root
-    certificates to verify the server's certificate.
+  When $root-certificates is nonempty, only those roots are used to verify
+    the server. Otherwise the installed roots are used.
   */
   constructor --certificate/tls.Certificate?=null --root-certificates/List=[]:
     certificate_ = certificate
@@ -61,6 +62,12 @@ class SdkTlsWrapper implements TlsWrapper:
         --server-name=server-name
         --certificate=certificate_
         --root-certificates=root-certificates_
+
+// Distinguish an omitted --tls from an explicitly configured SdkTlsWrapper.
+// Keep construction in the default argument so custom clients can omit SDK TLS.
+class DefaultTlsWrapper_ extends SdkTlsWrapper:
+  constructor --certificate/tls.Certificate?=null --root-certificates/List=[]:
+    super --certificate=certificate --root-certificates=root-certificates
 
 
 /**
@@ -88,7 +95,7 @@ class TcpTransport implements Transport BrokerTransport:
       --root-certificates/List=[]
       --server-name/string?=null
       --certificate/tls.Certificate?=null
-      --tls/TlsWrapper=(SdkTlsWrapper --certificate=certificate --root-certificates=root-certificates):
+      --tls/TlsWrapper=(DefaultTlsWrapper_ --certificate=certificate --root-certificates=root-certificates):
     check-tls-arguments_ tls --certificate=certificate --root-certificates=root-certificates
     return ReconnectingTlsTransport_ network --net-open=null --host=host --port=port
       --server-name=server-name
@@ -111,14 +118,14 @@ class TcpTransport implements Transport BrokerTransport:
       --root-certificates/List=[]
       --server-name/string?=null
       --certificate/tls.Certificate?=null
-      --tls/TlsWrapper=(SdkTlsWrapper --certificate=certificate --root-certificates=root-certificates):
+      --tls/TlsWrapper=(DefaultTlsWrapper_ --certificate=certificate --root-certificates=root-certificates):
     check-tls-arguments_ tls --certificate=certificate --root-certificates=root-certificates
     return ReconnectingTlsTransport_ null --net-open=net-open --host=host --port=port
       --server-name=server-name
       --tls=tls
 
   static check-tls-arguments_ wrapper/TlsWrapper --certificate/tls.Certificate? --root-certificates/List -> none:
-    if wrapper is not SdkTlsWrapper and (certificate or not root-certificates.is-empty):
+    if wrapper is not DefaultTlsWrapper_ and (certificate or not root-certificates.is-empty):
       throw "INVALID_ARGUMENT"
 
   constructor.from-subclass_:
@@ -231,4 +238,9 @@ class ReconnectingTlsTransport_ extends ReconnectingTransport_:
 
   new-connection_ -> tcp.Socket:
     socket := network_.tcp-connect host_ port_
-    return tls_.wrap socket --server-name=(server-name_ or host_)
+    wrapped/tcp.Socket? := null
+    try:
+      wrapped = tls_.wrap socket --server-name=(server-name_ or host_)
+      return wrapped
+    finally:
+      if not wrapped: catch: socket.close

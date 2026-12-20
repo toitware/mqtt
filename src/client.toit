@@ -68,7 +68,7 @@ class Client:
       --root-certificates /List = []
       --server-name /string? = null
       --certificate /tls.Certificate? = null
-      --tls /TlsWrapper = (SdkTlsWrapper --certificate=certificate --root-certificates=root-certificates)
+      --tls /TlsWrapper = (DefaultTlsWrapper_ --certificate=certificate --root-certificates=root-certificates)
       --logger /log.Logger = log.default
       --routes /Map = {:}:
     TcpTransport.check-tls-arguments_ tls --certificate=certificate --root-certificates=root-certificates
