@@ -102,6 +102,9 @@ class SimpleClient:
 
   /**
   Variant of $(constructor --host) that supports TLS.
+
+  See $(TcpTransport.tls --host) for the $server-name, $certificate, and
+    $tls arguments.
   */
   constructor.tls
       --host/string
@@ -109,10 +112,12 @@ class SimpleClient:
       --net-open/Lambda?=(:: net.open)
       --server-name/string?=null
       --certificate/tls.Certificate?=null
+      --tls/TlsWrapper=(DefaultTlsWrapper_ --certificate=certificate)
       --logger/log.Logger=log.default:
+    TcpTransport.check-tls-arguments_ tls --certificate=certificate --root-certificates=[]
     transport := TcpTransport.tls --host=host --port=port --net-open=net-open
           --server-name=server-name
-          --certificate=certificate
+          --tls=tls
     return SimpleClient --transport=transport --logger=logger
 
   /**
