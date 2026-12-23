@@ -101,7 +101,8 @@ class Client:
   If $background is true, then the handler task won't keep the program running
     if it is the only task left.
 
-  The $on-error callback is called when an error occurs.
+  The $on-error callback is called when an error occurs. At this point the client is
+    closed. This includes the case where the $reconnection-strategy gave up.
     The error is passed as the first argument to the callback.
 
   The $catch-all-callback is called when a message is received for a topic for which
@@ -123,6 +124,7 @@ class Client:
     task --background=background::
       exception := catch --trace:
         client_.handle: handle-packet_ it --catch-all-callback=catch-all-callback
+      if not exception: exception = client_.failure_
       if exception: on-error.call exception
     client_.when-running:
       subscribe-all-callbacks_
@@ -135,6 +137,10 @@ class Client:
       subscribe topic callback-entry.callback --max-qos=callback-entry.max-qos
 
   handle-packet_ packet/Packet --catch-all-callback/Lambda?:
+    // Read the payload before acking the packet. If the connection breaks in the
+    // middle of the payload, then the broker has to send the packet again.
+    if packet is PublishPacket: (packet as PublishPacket).payload
+
     // We ack the packet as soon as we call the registered callback.
     // This ensures that packets are acked in order (as required by the MQTT protocol).
     // It does not guarantee that the packet was correctly handled. If the callback
