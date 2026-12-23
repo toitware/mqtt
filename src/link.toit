@@ -69,7 +69,9 @@ class TcpConnector implements Connector:
       return result
     finally:
       if not success:
-        critical-do:
+        // Closing the network is an RPC. If the attempt ran into a timeout, then it
+        // would be aborted, and the network would never be released.
+        critical-do --no-respect-deadline:
           if socket: catch: socket.close
           if network: catch: network.close
 
