@@ -28,6 +28,13 @@ main:
   expect-equals #[1, 2, 3] received.payload
   expect-null (wire.read (io.Reader #[]))
 
+  // The payload has its own memory. A view on the data of the reader would keep the whole
+  // network packet alive.
+  chunk := encoded + encoded
+  received = wire.read (io.Reader chunk)
+  chunk.fill 0
+  expect-equals #[1, 2, 3] received.payload
+
   // Invalid framing, flags, IDs, and unsupported QoS must fail at the boundary.
   [
     #[0xd0, 2, 0xc0, 0],

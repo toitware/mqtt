@@ -22,37 +22,51 @@ class Wire:
 
   read reader/io.Reader -> Packet?:
     if not reader.try-ensure-buffered 1: return null
-    header := io.Buffer
     first := reader.read-byte
-    header.write-byte first
+    header-size := 1
     size := 0
     terminated := false
     for index := 0; index < 4; index++:
       byte := reader.read-byte
-      header.write-byte byte
+      header-size++
       size |= (byte & 0x7f) << (7 * index)
       if byte & 0x80 == 0:
         if index > 0 and byte == 0: throw (ProtocolError "non-minimal length")
         terminated = true
         break
     if not terminated: throw (ProtocolError "remaining length exceeds four bytes")
-    if size + header.size > max-packet-size: throw (CapacityError "packet bytes")
+    if size + header-size > max-packet-size: throw (CapacityError "packet bytes")
     kind := first >> 4
     flags := first & 15
     if kind != PublishPacket.TYPE and flags != (kind == 8 or kind == 10 ? 2 : 0):
       throw (ProtocolError "reserved flags")
-    body := reader.read-bytes size
+    body := read-body_ reader size
     // Use an isolated reader so even a malformed body cannot consume the next frame.
-    header.write body
-    frame := io.Reader header.bytes
+    body-reader := io.Reader body
     result/Packet? := null
     failure := catch:
-      result = Packet.decode-frame_ frame
-      if result is PublishPacket: (result as PublishPacket).payload
-      if frame.try-ensure-buffered 1: throw "trailing packet bytes"
+      result = Packet.decode-body_ body-reader --kind=kind --flags=flags --size=size
+      if body-reader.try-ensure-buffered 1: throw "trailing packet bytes"
       validate_ result body
     if failure: throw (ProtocolError failure)
     return result
+
+  /**
+  Reads $size bytes into a new byte array.
+
+  The payload of a publish packet is a view on this array. Therefore it must not be a view
+    on the data of the $reader: a few bytes would keep a whole network packet in memory.
+  Copying the data while it arrives needs less memory than buffering all of it first.
+  */
+  read-body_ reader/io.Reader size/int -> ByteArray:
+    body := ByteArray size
+    offset := 0
+    while offset < size:
+      chunk := reader.read --max-size=(size - offset)
+      if not chunk: throw io.Reader.UNEXPECTED-END-OF-READER
+      body.replace offset chunk
+      offset += chunk.size
+    return body
 
   encode packet/Packet -> ByteArray:
     bytes := packet.serialize
