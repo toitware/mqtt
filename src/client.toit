@@ -39,6 +39,7 @@ class Client:
       --routes /Map = {:}:
     logger_ = logger
     client_ = FullClient --transport=transport --logger=logger
+    client_.active-subscriptions_ = :: active-subscriptions_
     routes.do: | topic/string callback/Lambda |
       max-qos := 1
       subscription-callbacks_.set topic (CallbackEntry_ callback max-qos)
@@ -111,6 +112,9 @@ class Client:
   If a $reconnection-strategy is provided, uses it for reconnection attempts.
     Otherwise, uses the $TenaciousReconnectionStrategy with a delay of the number
     of attempts in seconds.
+
+  If the broker doesn't have a session for this client after a reconnect, then the client
+    subscribes to all its topics again. Messages that were published in the meantime are lost.
   */
   start -> none
       --options /SessionOptions
@@ -128,6 +132,13 @@ class Client:
       if exception: on-error.call exception
     client_.when-running:
       subscribe-all-callbacks_
+
+  /** All subscriptions as a list of $TopicQos. */
+  active-subscriptions_ -> List:
+    result := []
+    subscription-callbacks_.do: | topic/string callback-entry/CallbackEntry_ |
+      result.add (TopicQos topic --max-qos=callback-entry.max-qos)
+    return result
 
   /**
   Subscribes to all callbacks in the topic tree.

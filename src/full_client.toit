@@ -846,6 +846,12 @@ class FullClient:
   failure_ /any := null
 
   /**
+  A lambda that returns the active subscriptions as a list of $TopicQos.
+  If set, the client subscribes to these topics again when the broker lost the session.
+  */
+  active-subscriptions_ /Lambda? := null
+
+  /**
   Latch that is set when the $handle method is run. This indicates that the
     client is running.
 
@@ -1358,6 +1364,13 @@ class FullClient:
         // and reconnect.
         should-abandon := : connection_.is-alive or not may-reconnect_
         catch --unwind=should-abandon:
+          // The broker doesn't have our subscriptions anymore. This happens for clean
+          // sessions, or if the broker was restarted.
+          if had-session == false and not is-initial-connection and active-subscriptions_:
+            topics := active-subscriptions_.call
+            if not topics.is-empty:
+              connection_.write (SubscribePacket topics --packet-id=session_.next-packet-id)
+
           session_.do --pending: | persisted/PersistedPacket |
             packet-id := persisted.packet-id
             topic := persisted.topic
