@@ -24,3 +24,12 @@ class ConnectionError extends MqttError:
 class CapacityError extends MqttError:
   constructor resource/string:
     super "CAPACITY_EXCEEDED" --cause=resource
+
+/**
+Whether the $failure is a failed allocation.
+
+Running out of memory is often temporary. For example, a TLS handshake needs a lot of
+  memory for a short time. It doesn't mean that a packet or the storage is broken.
+*/
+is-out-of-memory_ failure/any -> bool:
+  return failure == "ALLOCATION_FAILED" or failure == "OUT_OF_MEMORY" or failure == "MALLOC_FAILED"

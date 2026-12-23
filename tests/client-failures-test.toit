@@ -6,6 +6,8 @@ import expect show *
 import mqtt
 import mqtt.completion show Completion_
 import mqtt.packets show *
+import mqtt.wire show Wire
+import system
 import .support.peer
 
 class DelayedWrite implements mqtt.Link:
@@ -77,6 +79,37 @@ ambiguous-write-is-replayed:
   expect replay.duplicate
   expect-equals original.packet-id replay.packet-id
   second.send (PubAckPacket --packet-id=replay.packet-id)
+  receipt.wait
+  client.close --force
+  client.wait-closed
+
+out-of-memory-is-retried:
+  connector := ScriptConnector
+  peers := [Peer, Peer]
+  peers.do: connector.links.add it.client-link
+  client := mqtt.Client --connector=connector
+      --options=(mqtt.SessionOptions --client-id="fault-test" --keep-alive=Duration.ZERO)
+      --retry=(mqtt.RetryPolicy --attempts=1 --initial-delay=(Duration --ms=50))
+      --max-packet-size=1_000_000
+      --max-pending-bytes=1_000_000
+  client.start
+  peers[0].accept
+  client.wait-connected
+  receipt := client.publish "x" (ByteArray 400_000)
+  // There is enough memory for the message, but not for the encoded packet.
+  used := (system.process-stats --gc)[system.STATS-INDEX-ALLOCATED-MEMORY]
+  set-max-heap-size_ used + 200_000
+  try:
+    expect-null peers[0].receive
+  finally:
+    set-max-heap-size_ 0
+  expect-equals "ALLOCATION_FAILED" client.last-connection-error.cause
+  // The client connects again, and the message isn't lost.
+  peers[1].accept
+  wire := Wire --max-packet-size=1_000_000
+  packet := wire.read (PeerReader_ peers[1].link)
+  expect-equals 400_000 (packet as PublishPacket).payload.size
+  peers[1].send (PubAckPacket --packet-id=(packet as PublishPacket).packet-id)
   receipt.wait
   client.close --force
   client.wait-closed
@@ -154,6 +187,7 @@ main:
   with-timeout --ms=5_000:
     ack-before-write-returns
     ambiguous-write-is-replayed
+    out-of-memory-is-retried
     close-interrupts-backoff
     retry-exhaustion-fails-queued-work
     authentication-is-not-retried

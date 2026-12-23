@@ -179,6 +179,8 @@ class Client:
         state_.begin-attempt
         failure := catch: connect-and-run_
         if state_.stopping: break
+        // Closing the connection releases memory, and accepted operations stay pending.
+        if is-out-of-memory_ failure: failure = ConnectionError "OUT_OF_MEMORY" failure
         if not failure: failure = ConnectionError "CONNECTION_CLOSED" null
         if connected-since_ and Time.monotonic-us - connected-since_ >= retry_.stable-after.in-us:
           attempt = 0
