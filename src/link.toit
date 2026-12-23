@@ -116,8 +116,13 @@ class LinkWriter_ extends io.Writer:
   link_/Link
   constructor .link_:
   try-write_ data/io.Data from/int to/int -> int:
-    bytes := ByteArray (to - from)
-    data.write-to-byte-array bytes --at=0 from to
+    bytes/ByteArray := ?
+    if data is ByteArray:
+      // Don't copy the rest of the data after every partial write.
+      bytes = (data as ByteArray)[from..to]
+    else:
+      bytes = ByteArray (to - from)
+      data.write-to-byte-array bytes --at=0 from to
     count := link_.write bytes
     if count <= 0 or count > bytes.size: throw "INVALID_WRITE_PROGRESS"
     return count

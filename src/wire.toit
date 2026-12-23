@@ -58,7 +58,10 @@ class Wire:
     bytes := packet.serialize
     if bytes.size > max-packet-size: throw (CapacityError "packet bytes")
     // The same rules apply to locally constructed and received packets.
-    read (io.Reader bytes)
+    body-start := 1
+    while bytes[body-start++] & 0x80 != 0: null
+    failure := catch: validate_ packet bytes[body-start..]
+    if failure: throw (ProtocolError failure)
     return bytes
 
   validate_ packet/Packet body/ByteArray:
@@ -70,9 +73,11 @@ class Wire:
       if p.password and not p.username: throw "password without username"
       validate-string p.client-id --allow-empty=p.clean-session
       if p.username: validate-string p.username --allow-empty
+      if p.password and p.password.size > 0xffff: throw "password too long"
       if p.last-will:
         validate-topic p.last-will.topic
         if not 0 <= p.last-will.qos <= 1: throw "unsupported will qos"
+        if p.last-will.payload.size > 0xffff: throw "will payload too long"
     else if packet is ConnAckPacket:
       p := packet as ConnAckPacket
       if body[0] & 0xfe != 0: throw "reserved connack flags"
