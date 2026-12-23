@@ -847,6 +847,9 @@ class FullClient:
   */
   handling-latch_ /monitor.Latch := monitor.Latch
 
+  /** The task that runs the $handle method. */
+  handling-task_ /any := null
+
   /**
   A mutex to queue the senders.
 
@@ -932,6 +935,7 @@ class FullClient:
   handle [on-packet] -> none:
     if state_ != STATE-CONNECTED_: throw "INVALID_STATE"
     state_ = STATE-HANDLING_
+    handling-task_ = Task.current
 
     try:
       handling-latch_.set true
@@ -1120,6 +1124,10 @@ class FullClient:
     a new message on that topic.
   Not all MQTT brokers support $retain.
 
+  If $qos is 1, and too many messages haven't been acknowledged yet, waits for an acknowledgement
+    first. See the `--max-inflight` parameter of $SessionOptions. This limit doesn't apply when
+    this function is called from the block of $handle, as this would block the client forever.
+
   The $persistence-token parameter is used when a packet is sent with $qos equal to 1. In this case
     the $PersistedPacket that is given to the $PersistenceStore contains this token. The persistence
     store can use this information to avoid keeping the data in memory, or to clear data from
@@ -1136,8 +1144,11 @@ class FullClient:
     if qos == 0:
       send-publish_ topic byte-array-payload --packet-id=null --qos=qos --retain=retain
     else if  qos == 1:
-      ack-received-signal_.wait:
-        is-closed or session_.pending-count < session_.options.max-inflight
+      // The task that handles incoming packets also handles the acks. If it waited here, then
+      // no ack would ever arrive.
+      if Task.current != handling-task_:
+        ack-received-signal_.wait:
+          is-closed or session_.pending-count < session_.options.max-inflight
       if is-closed: throw CLIENT-CLOSED-EXCEPTION
       packet-id := session_.next-packet-id
       // We need to tell the session_ to keep acks for this packet id before we
