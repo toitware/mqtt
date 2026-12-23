@@ -39,6 +39,10 @@ A simple MQTT client that can send messages to a broker.
 class SimpleClient:
   static PROTOCOL-ERROR_ ::= "PROTOCOL_ERROR"
   static CONNECTION-CLOSED_ ::= "CONNECTION_CLOSED"
+  static NO-RESPONSE_ ::= "NO_RESPONSE_FROM_BROKER"
+
+  /** How long a graceful $close waits for the broker to close the connection. */
+  static DISCONNECT-TIMEOUT_ ::= Duration --s=10
 
   /**
   The client has been created. Handle has not been called yet.
@@ -71,6 +75,8 @@ class SimpleClient:
   pinger-task_/Task? := null
   connection-monitor_/MutexSignal := MutexSignal
   last-received_/Packet? := null
+  // The number of tasks that wait for an ack.
+  waiting-count_/int := 0
   received-queue_/Deque := Deque
   // The error is set the first time we encounter one.
   error_/any := null
@@ -161,27 +167,39 @@ class SimpleClient:
     // Kill the pinger-task.
     if pinger-task_: pinger-task_.cancel
 
-    disconnect-packet := DisconnectPacket
-    send-packet_ disconnect-packet
+    try:
+      // The user might call close in a `finally` clause of a canceled task. We have to
+      // finish, as there won't be another chance to do so.
+      critical-do:
+        // If the connection breaks now, then there is nobody to tell anymore.
+        catch:
+          with-timeout DISCONNECT-TIMEOUT_:
+            send-packet_ DisconnectPacket
+            connection-monitor_.wait: state_ == STATE-CLOSED_
+    finally:
+      if state_ != STATE-CLOSED_: tear-down_
 
-    connection-monitor_.wait: state_ == STATE-CLOSED_
+  /**
+  Tears down the client.
 
-  tear-down_:
-    critical-do:
+  If $in-monitor is true, then the current task owns the $connection-monitor_. In that
+    case, leaving the monitor notifies the waiting tasks.
+  */
+  tear-down_ --in-monitor/bool=false:
+    critical-do --no-respect-deadline:
       state_ = STATE-CLOSED_
       if reader-task_: reader-task_.cancel
       if pinger-task_: pinger-task_.cancel
       if transport_:
         transport_.close
       transport_ = null
-    // Notify any listeners. They are probably unblocked now.
-    connection-monitor_.raise
+      // Notify any listeners. They are probably unblocked now.
+      if not in-monitor: connection-monitor_.raise
 
-  error_ reason/string --do-throw/bool=false:
+  error_ reason/any --do-throw/bool=false --in-monitor/bool=false:
     if not error_:
       error_ = reason
-      if on-error_: on-error_.call reason
-      tear-down_
+      tear-down_ --in-monitor=in-monitor
     if do-throw: throw error_
 
   run-protected-task_ name/string fun/Lambda --background/bool -> Task:
@@ -190,7 +208,11 @@ class SimpleClient:
         fun.call
       if e:
         logger_.error "task failed" --tags={"task": name, "error": e}
+        // If another task encountered the error first, or if it is waiting for an ack, then it
+        // throws the error.
+        is-first := not error_ and waiting-count_ == 0
         error_ e
+        if is-first and on-error_: on-error_.call e
 
   /**
   Variant of $(start --options).
@@ -231,6 +253,7 @@ class SimpleClient:
       --options/SessionOptions
       --on-error/Lambda=(:: /* Do nothing */)
       --drop-incoming/bool=false:
+    on-error_ = on-error
     packet := ConnectPacket options.client-id
         --clean-session=options.clean-session
         --username=options.username
@@ -324,19 +347,34 @@ class SimpleClient:
             "state": state_,
             "waiting-for": kind,
           }
-      error_ CONNECTION-CLOSED_ --do-throw
+      error_ CONNECTION-CLOSED_ --do-throw --in-monitor
     return false
 
   start-pings_ --keep-alive/Duration:
+    // A duration of 0 means that no pings are necessary.
+    if keep-alive == Duration.ZERO: return
+    received-size := -1
     while state_ == STATE-CONNECTED_:
       sleep keep-alive
-      send-packet_ PingReqPacket
+      // The broker must have responded to the last ping by now.
+      new-received-size := reader_.processed + reader_.buffered-size
+      if new-received-size == received-size: throw NO-RESPONSE_
+      received-size = new-received-size
+      send-in-background_ PingReqPacket
+
+  /**
+  Sends the given $packet from one of the client's own tasks.
+  Contrary to $send-packet_, the task has to handle errors.
+  */
+  send-in-background_ packet/Packet:
+    connection-monitor_.do: writer_.write packet.serialize
 
   /**
   Sends the given packet.
+  Expects the caller to have taken $connection-monitor_.
   */
   send-packet_ --without-mutex/True packet/Packet:
-    if state_ == STATE-CLOSED_: throw CONNECTION-CLOSED_
+    check-connection_
     try:
       catch --trace --unwind=true:
         writer_.write packet.serialize
@@ -345,26 +383,28 @@ class SimpleClient:
         logger_.debug "failed to send packet" --tags={
           "error": exception.value
         }
-        error_ exception.value
+        error_ exception.value --in-monitor
 
   send-packet_ packet/Packet:
-    connection-monitor_.do:
-      check-connection_
-      send-packet_ --without-mutex packet
+    connection-monitor_.do: send-packet_ --without-mutex packet
 
   send-and-wait-for-ack_ packet/Packet --packet-id/int --kind/string:
     logger_.debug "sending and waiting for ack" --tags={"packet-id": packet-id}
-    connection-monitor_.do-wait
-        --do=: send-packet_ --without-mutex packet
-        --wait=:
-          look-for-received_ --without-mutex --kind=kind:
-            if last-received_ is AckPacket:
-              ack := last-received_ as AckPacket
-              if ack.packet-id == packet-id:
-                logger_.debug "ack received" --tags={"packet-id": packet-id}
-              ack.packet-id == packet-id
-            else:
-              false
+    waiting-count_++
+    try:
+      connection-monitor_.do-wait
+          --do=: send-packet_ --without-mutex packet
+          --wait=:
+            look-for-received_ --without-mutex --kind=kind:
+              if last-received_ is AckPacket:
+                ack := last-received_ as AckPacket
+                if ack.packet-id == packet-id:
+                  logger_.debug "ack received" --tags={"packet-id": packet-id}
+                ack.packet-id == packet-id
+              else:
+                false
+    finally:
+      waiting-count_--
 
   next-packet-id_ -> int:
     result := packet-id_++ & 0xFFFF
@@ -455,7 +495,7 @@ class SimpleClient:
     if packet.qos == 1:
       logger_.debug "sending ack" --tags={"packet-id": packet.packet-id}
       ack := PubAckPacket --packet-id=packet.packet-id
-      catch --trace: send-packet_ ack
+      send-in-background_ ack
 
 monitor MutexSignal:
   do [block]:
