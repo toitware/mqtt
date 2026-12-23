@@ -83,3 +83,54 @@ main:
   expect (matches "\$SYS/#" "\$SYS/status")
   ["", "a+", "a/#/b", "a/b#"].do:
     expect-not-null (catch: validate-filter it)
+
+  // Packets that can't be represented are rejected before they are sent.
+  large := Wire --max-packet-size=200_000
+  [
+    ConnectPacket "client" --clean-session --username="user" --password=("x" * 0x10000)
+        --keep-alive=Duration.ZERO
+        --last-will=null,
+    ConnectPacket "client" --clean-session --username=null --password=null
+        --keep-alive=Duration.ZERO
+        --last-will=(LastWill "status" (ByteArray 0x10000) --qos=0),
+    ConnectPacket "client" --clean-session --username=null --password="secret"
+        --keep-alive=Duration.ZERO
+        --last-will=null,
+    PublishPacket "a/+" #[] --qos=0 --retain=false --packet-id=null,
+    PublishPacket "a" #[] --qos=1 --retain=false --packet-id=0,
+    SubscribePacket [TopicQos "a#"] --packet-id=1,
+    UnsubscribePacket [] --packet-id=1,
+  ].do: | packet/Packet |
+    encode-failure := catch: large.encode packet
+    expect encode-failure is ProtocolError
+
+  // Compare the matcher with a simple one, for all short filters and topics.
+  filters := (all-strings ["a", "b", "/", "+", "#", "\$"] 4).filter: | filter/string |
+    (catch: validate-filter filter) == null
+  topics := all-strings ["a", "b", "/", "\$"] 4
+  filters.do: | filter/string |
+    topics.do: | topic/string |
+      if (matches-levels filter topic) != (matches filter topic):
+        throw "wrong match: '$filter' '$topic'"
+
+// All non-empty strings with up to $max-size of the given $parts.
+all-strings parts/List max-size/int -> List:
+  result := []
+  current := [""]
+  max-size.repeat:
+    next := []
+    current.do: | prefix/string | parts.do: next.add "$prefix$it"
+    result.add-all next
+    current = next
+  return result
+
+matches-levels filter/string topic/string -> bool:
+  if topic.starts-with "\$" and not filter.starts-with "\$": return false
+  filters := filter.split "/"
+  levels := topic.split "/"
+  filters.size.repeat: | index |
+    level := filters[index]
+    if level == "#": return true
+    if index >= levels.size: return false
+    if level != "+" and level != levels[index]: return false
+  return filters.size == levels.size
