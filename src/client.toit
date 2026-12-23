@@ -239,6 +239,7 @@ class Client:
           if received.generation != generation_: continue
           if received.failure: throw received.failure
           if not received.packet: throw (ConnectionError "CONNECTION_CLOSED" null)
+          keepalive.read Time.monotonic-us
           handle-packet_ received.packet keepalive
       connection_.write DisconnectPacket
     finally:
