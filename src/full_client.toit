@@ -19,12 +19,16 @@ CLIENT-CLOSED-EXCEPTION ::= "CLIENT_CLOSED"
 /**
 A class that ensures that the connection to the broker is kept alive.
 
-When necessary sends ping packets to the broker.
+When necessary sends ping packets to the broker. Closes the connection if the broker
+  doesn't respond anymore.
 */
 class ActivityChecker_:
+  static NO-RESPONSE_ ::= "NO_RESPONSE_FROM_BROKER"
+
   connection_ /Connection_
   keep-alive_ /Duration
-  current-connection_ /Connection_? := null
+  /** When the last ping was sent, or null if the broker responded since then. */
+  ping-sent-us_ /int? := null
 
   constructor .connection_ --keep-alive/Duration:
     keep-alive_ = keep-alive
@@ -35,22 +39,39 @@ class ActivityChecker_:
   Returns a duration for when it wants to be called again.
   */
   check -> Duration:
-    // TODO(florian): we should be more clever here:
-    // We should monitor when the transport starts writing, and when it gets a chunk through.
-    // Also, we should monitor that we actually get something from the server.
-    last-write-us := connection_.transport_.last-write-us
-    remaining-keep-alive-us := keep-alive_.in-us - (Time.monotonic-us - last-write-us)
-    if remaining-keep-alive-us > 0:
-      remaining-keep-alive := Duration --us=remaining-keep-alive-us
-      return remaining-keep-alive
-    else if not connection_.is-writing:
-      // TODO(florian): we need to keep track of whether we have sent a ping.
-      connection_.write PingReqPacket
-      return keep-alive_ / 2
-    else:
-      // TODO(florian): we are currently sending.
-      // We should detect timeouts on the sending.
+    transport := connection_.transport_
+    keep-alive-us := keep-alive_.in-us
+    now := Time.monotonic-us
+
+    // The time since when we have been waiting for data from the broker.
+    // If nobody is reading (because the user is still handling a packet), then we don't know
+    // whether the broker sent something.
+    waiting-since-us := transport.is-reading ? transport.reading-since-us : now
+
+    if ping-sent-us_:
+      if waiting-since-us > ping-sent-us_:
+        ping-sent-us_ = null
+      else:
+        remaining-us := ping-sent-us_ + keep-alive-us - now
+        if remaining-us > 0: return Duration --us=remaining-us
+        connection_.close --reason=NO-RESPONSE_
+        return keep-alive_
+
+    // Send a ping if the broker hasn't heard from us, or if we haven't heard from the broker.
+    remaining-us := (min transport.last-write-us waiting-since-us) + keep-alive-us - now
+    if remaining-us > 0: return Duration --us=remaining-us
+
+    if connection_.is-writing:
+      // As long as the write makes progress there is no need for a ping.
+      if waiting-since-us + keep-alive-us <= now and
+          transport.is-writing and transport.writing-since-us + keep-alive-us <= now:
+        connection_.close --reason=NO-RESPONSE_
       return keep-alive_
+
+    connection_.write PingReqPacket
+    // If the user is still handling a packet, then the response can't be seen.
+    if transport.is-reading: ping-sent-us_ = Time.monotonic-us
+    return keep-alive_
 
   run:
     while not Task.current.is-canceled and not connection_.is-closed:
