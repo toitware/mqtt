@@ -76,13 +76,19 @@ class Broker:
     started_ = true
     task --background:: run_
 
-  /** Stops accepting connections and closes all clients. */
+  /**
+  Stops accepting connections and closes all clients.
+
+  Can be called from a canceled task, for example in a finally clause.
+  */
   close -> none:
-    stop_
-    if not started_:
-      started_ = true
-      failure := catch: state_.close
-      lifetime_.complete --failure=(tasks_.failure or failure)
+    // Monitor calls throw in a canceled task.
+    critical-do --no-respect-deadline:
+      stop_
+      if not started_:
+        started_ = true
+        failure := catch: state_.close
+        lifetime_.complete --failure=(tasks_.failure or failure)
 
   /** Waits for all connection tasks and storage cleanup; throws terminal failure. */
   wait-closed -> none:
