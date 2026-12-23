@@ -214,6 +214,9 @@ class Client:
       if failure:
         if failure is MqttError: throw failure
         throw (ConnectionError "HANDSHAKE_FAILED" failure)
+      // The broker may close the connection without an answer, for example while it
+      // restarts. That's not a protocol error, and is worth another attempt.
+      if not response: throw (ConnectionError "CONNECTION_CLOSED" null)
       if response is not ConnAckPacket: throw (ProtocolError "expected CONNACK")
       ack := response as ConnAckPacket
       if ack.return-code == 3: throw (ConnectionError "SERVER_UNAVAILABLE" ack.return-code)

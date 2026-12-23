@@ -117,6 +117,26 @@ authentication-is-not-retried:
   expect-equals "CONNECTION_REFUSED" failure.kind
   expect-equals 1 connector.attempts
 
+close-before-connack-is-retried:
+  // For example a broker that is restarting, or a load balancer without a broker.
+  first := Peer
+  second := Peer
+  connector := ScriptConnector
+  connector.links.add first.client-link
+  connector.links.add second.client-link
+  client := new-client connector
+  client.start
+  expect first.receive is ConnectPacket
+  first.close
+  second.accept
+  client.wait-connected
+  expect-equals 2 connector.attempts
+  failure := client.last-connection-error
+  expect failure is mqtt.ConnectionError
+  expect-equals "CONNECTION_CLOSED" failure.kind
+  client.close --force
+  client.wait-closed
+
 inbox-overflow-is-observable:
   peer := Peer
   connector := ScriptConnector
@@ -157,5 +177,6 @@ main:
     close-interrupts-backoff
     retry-exhaustion-fails-queued-work
     authentication-is-not-retried
+    close-before-connack-is-retried
     inbox-overflow-is-observable
     missing-pong-fails-the-connection
