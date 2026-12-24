@@ -175,7 +175,9 @@ class Connection_:
     if is-closed: return
     logger_.debug "closing connection" --tags={"reason": reason}
     assert: closing-reason_ == null
-    critical-do:
+    // The deadline of the task may already have passed. We still need to close
+    // the transport completely.
+    critical-do --no-respect-deadline:
       closing-reason_ = reason
       // By setting the state to closed we quell any error messages from disconnecting the transport.
       state_ = STATE-CLOSED_
@@ -838,6 +840,18 @@ class FullClient:
   connecting_ /monitor.Mutex := monitor.Mutex
 
   /**
+  The reason why the client gave up connecting to the broker.
+  Null, if the client was closed by the user.
+  */
+  failure_ /any := null
+
+  /**
+  A lambda that returns the active subscriptions as a list of $TopicQos.
+  If set, the client subscribes to these topics again when the broker lost the session.
+  */
+  active-subscriptions_ /Lambda? := null
+
+  /**
   Latch that is set when the $handle method is run. This indicates that the
     client is running.
 
@@ -914,6 +928,8 @@ class FullClient:
 
     state_ = STATE-CONNECTING_
     reconnect_ --is-initial-connection
+    // Don't resurrect a client that another task just closed.
+    if is-closed: throw CLIENT-CLOSED-EXCEPTION
     state_ = STATE-CONNECTED_
 
   /**
@@ -959,9 +975,17 @@ class FullClient:
         if packet is PublishPacket or packet is SubAckPacket or packet is UnsubAckPacket:
           unacked-packet_ = packet
           try:
-            on-packet.call packet
-            packet.ensure-drained_
-            if is-running and unacked-packet_: ack unacked-packet_
+            should-continue := : packet.has-read-failed_ and (is-closed or may-reconnect_)
+            exception := catch --unwind=(: not should-continue.call):
+              on-packet.call packet
+              packet.ensure-drained_
+            if exception:
+              // The connection broke in the middle of the payload.
+              // Without an ack, the broker sends packets with qos=1 again.
+              logger_.info "failed to read payload" --tags={"error": exception}
+              connection_.close --reason=exception
+            else if is-running and unacked-packet_:
+              ack unacked-packet_
           finally:
             unacked-packet_ = null
         else if packet is ConnAckPacket:
@@ -1248,12 +1272,15 @@ class FullClient:
   */
   do-connected_ --allow-disconnected/bool=false [block]:
     if is-closed and not (allow-disconnected and state_ == STATE-DISCONNECTED_): throw CLIENT-CLOSED-EXCEPTION
-    while not Task.current.is-canceled:
+    while true:
+      // Another task might be reconnecting. Wait for it to finish. Otherwise we could,
+      // for example, read the response to its connect packet.
+      // This throws if the task was canceled, unless it is in a critical section.
+      connecting_.do: null
+
       // If the connection is still alive, or if the manager doesn't want us to reconnect, let the
       // exception go through.
-      should-abandon := :
-        connection_.is-alive or reconnection-strategy_.is-closed or
-          not reconnection-strategy_.should-try-reconnect transport_
+      should-abandon := : connection_.is-alive or not may-reconnect_
 
       exception := catch --unwind=should-abandon:
         block.call
@@ -1313,15 +1340,21 @@ class FullClient:
               if return-code != 0:
                 refused-reason := refused-reason-for-return-code_ return-code
                 connection_.close --reason=refused-reason
+                // The broker is just temporarily not able to handle the connection.
+                // Let the reconnection strategy try again.
+                if return-code == ConnAckPacket.SERVER-UNAVAILABLE: throw refused-reason
                 // The broker refused the connection. This means that the
                 // problem isn't due to a bad connection but almost certainly due to
                 // some bad arguments (like a bad client-id). As such don't try to reconnect
                 // again and just give up.
-                close --force
+                give-up_ refused-reason
                 throw refused-reason
               ack.session-present
             --disconnect = :
               connection_.write DisconnectPacket
+
+        // Without a result the strategy was closed, and there is no connection.
+        if had-session == null: throw CLIENT-CLOSED-EXCEPTION
 
         // If we are here, then the reconnection succeeded.
         // If we throw now, then we should go through the standard way of dealing with a disconnect.
@@ -1333,17 +1366,51 @@ class FullClient:
         // Resend the pending messages.
         // If we didn't have a session, then we just send the data again. We might send the data too
         // often, but there isn't much we can do.
-        session_.do --pending: | persisted/PersistedPacket |
-          packet-id := persisted.packet-id
-          topic := persisted.topic
-          payload := persisted.payload
-          retain := persisted.retain
-          packet := PublishPacket topic payload --packet-id=packet-id --qos=1 --retain=retain --duplicate=had-session
-          connection_.write packet
+        // If the connection breaks again, just return. The caller will find a closed connection
+        // and reconnect.
+        should-abandon := : connection_.is-alive or not may-reconnect_
+        catch --unwind=should-abandon:
+          // The broker doesn't have our subscriptions anymore. This happens for clean
+          // sessions, or if the broker was restarted.
+          if had-session == false and not is-initial-connection and active-subscriptions_:
+            topics := active-subscriptions_.call
+            if not topics.is-empty:
+              connection_.write (SubscribePacket topics --packet-id=session_.next-packet-id)
+
+          session_.do --pending: | persisted/PersistedPacket |
+            packet-id := persisted.packet-id
+            topic := persisted.topic
+            payload := persisted.payload
+            retain := persisted.retain
+            packet := PublishPacket topic payload --packet-id=packet-id --qos=1 --retain=retain --duplicate=had-session
+            connection_.write packet
 
       finally: | is-exception exception |
-        if is-exception and should-force-close:
-          close --force
+        if is-exception:
+          if is-initial-connection or (should-force-close and not is-interrupted_):
+            give-up_ exception.value
+          else:
+            // Only this task doesn't want to wait any longer. Leave it to the other
+            // tasks (at least the one that runs $handle) to connect.
+            // If we were already connected, then some subscriptions or pending messages
+            // might not have been sent. They are only sent again with a new connection.
+            connection_.close --reason=exception.value
+
+  /** Whether the client is allowed to connect again if the connection breaks. */
+  may-reconnect_ -> bool:
+    return not reconnection-strategy_.is-closed and reconnection-strategy_.should-try-reconnect transport_
+
+  /** Whether the current task was canceled, or its deadline has passed. */
+  is-interrupted_ -> bool:
+    if Task.current.is-canceled: return true
+    deadline := Task.current.deadline
+    return deadline != null and Time.monotonic-us >= deadline
+
+  /** Closes the client, because it can't connect to the broker. */
+  give-up_ reason/any -> none:
+    if not is-closed: failure_ = reason
+    close --force
+
   /** Tears down the client. */
   tear-down_:
     critical-do:
