@@ -1272,9 +1272,10 @@ class FullClient:
   */
   do-connected_ --allow-disconnected/bool=false [block]:
     if is-closed and not (allow-disconnected and state_ == STATE-DISCONNECTED_): throw CLIENT-CLOSED-EXCEPTION
-    while not Task.current.is-canceled:
+    while true:
       // Another task might be reconnecting. Wait for it to finish. Otherwise we could,
       // for example, read the response to its connect packet.
+      // This throws if the task was canceled, unless it is in a critical section.
       connecting_.do: null
 
       // If the connection is still alive, or if the manager doesn't want us to reconnect, let the

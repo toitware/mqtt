@@ -26,6 +26,7 @@ main:
   test-interrupted-publish
   test-interrupted-publish --cancel
   test-interrupted-resending
+  test-publish-in-canceled-task
   test-close-while-connecting
   test-server-unavailable
   test-give-up-reports-error
@@ -311,6 +312,37 @@ test-interrupted-resending:
   expect (received.contains "pending-1")
   expect (received.contains "pending-2")
   expect-not client.is-closed
+  client.close
+  broker.close
+
+/**
+A canceled task can still send messages in a critical section. For example, to tell
+  others that the device goes offline.
+*/
+test-publish-in-canceled-task:
+  received := {}
+  broker := ScriptedBroker:: | connection/ScriptedConnection |
+    connection.accept
+    connection.serve:
+      if it is mqtt.PublishPacket: received.add (it as mqtt.PublishPacket).topic
+  client := start broker
+  is-done := false
+  canceled := task::
+    try:
+      sleep --ms=10_000
+    finally:
+      critical-do:
+        client.publish "offline-0" "message" --qos=0
+        client.publish "offline-1" "message" --qos=1
+        is-done = true
+  sleep --ms=10
+  canceled.cancel
+  wait-until: is-done
+  // Make sure the broker handled everything that was sent before.
+  client.publish "other" "message" --qos=1
+  wait-until: received.contains "other"
+  expect (received.contains "offline-0")
+  expect (received.contains "offline-1")
   client.close
   broker.close
 
