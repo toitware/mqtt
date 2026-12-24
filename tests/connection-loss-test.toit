@@ -25,6 +25,8 @@ main:
   test-slow-handler-during-reconnect
   test-interrupted-publish
   test-interrupted-publish --cancel
+  test-interrupted-resending
+  test-close-while-connecting
   test-server-unavailable
   test-give-up-reports-error
 
@@ -251,6 +253,84 @@ test-interrupted-publish --cancel/bool=false:
   client.publish "other" "message" --qos=1
   expect-equals [] errors
   client.close
+  broker.close
+
+/** A persistence store that can cancel the task that resends the messages. */
+class CancelingStore extends mqtt.MemoryPersistenceStore:
+  task-to-cancel/Task? := null
+
+  do [block] -> none:
+    super: | packet/mqtt.PersistedPacket |
+      block.call packet
+      if task-to-cancel: task-to-cancel.cancel
+
+/**
+A task that reconnects is canceled after it has connected, but before it has sent
+  all pending messages. Another task must send them.
+*/
+test-interrupted-resending:
+  received := {}
+  is-handling := false
+  is-interrupted := false
+  broker := ScriptedBroker:: | connection/ScriptedConnection |
+    connection.accept
+    if connection.index == 0:
+      // Never acks the messages.
+      2.repeat: connection.read
+      connection.write (publish-packet "topic" #[] --qos=0)
+      wait-until: is-handling
+    else:
+      connection.serve:
+        if it is mqtt.PublishPacket: received.add (it as mqtt.PublishPacket).topic
+  store := CancelingStore
+  client := mqtt.FullClient --logger=LOGGER
+      --transport=(mqtt.TcpTransport --host="localhost" --port=broker.port)
+  client.connect
+      --options=(mqtt.SessionOptions --client-id="client")
+      --persistence-store=store
+      --reconnection-strategy=(mqtt.TenaciousReconnectionStrategy
+          --logger=LOGGER
+          --delay-lambda=:: Duration --ms=50)
+  task --background::
+    client.handle:
+      is-handling = true
+      wait-until: is-interrupted
+  client.when-running:
+    client.publish "pending-1" "message"
+    client.publish "pending-2" "message"
+  wait-until: broker.connection-count == 1 and broker.open-count == 0
+  // The handler is busy, so this task connects again.
+  store.task-to-cancel = task --background::
+    while true:
+      client.publish "other" "message" --qos=0
+      sleep --ms=5
+  wait-until: store.task-to-cancel.is-canceled
+  store.task-to-cancel = null
+  is-interrupted = true
+  wait-until: store.is-empty
+  expect (received.contains "pending-1")
+  expect (received.contains "pending-2")
+  expect-not client.is-closed
+  client.close
+  broker.close
+
+/** Closing the client while it waits for the next attempt makes the connect fail. */
+test-close-while-connecting:
+  broker := ScriptedBroker:: | connection/ScriptedConnection |
+    connection.accept --return-code=mqtt.ConnAckPacket.SERVER-UNAVAILABLE
+  client := mqtt.FullClient --logger=LOGGER
+      --transport=(mqtt.TcpTransport --host="localhost" --port=broker.port)
+  task --background::
+    wait-until: broker.connection-count == 1 and broker.open-count == 0
+    sleep --ms=10
+    client.close
+  expect-throw mqtt.CLIENT-CLOSED-EXCEPTION:
+    client.connect
+        --options=(mqtt.SessionOptions --client-id="client")
+        --reconnection-strategy=(mqtt.TenaciousReconnectionStrategy
+            --logger=LOGGER
+            --delay-lambda=:: Duration --ms=500)
+  expect client.is-closed
   broker.close
 
 /** Refusing a connection with "server unavailable" is a temporary problem. */
