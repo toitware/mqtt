@@ -39,6 +39,7 @@ class Client:
       --routes /Map = {:}:
     logger_ = logger
     client_ = FullClient --transport=transport --logger=logger
+    client_.active-subscriptions_ = :: active-subscriptions_
     routes.do: | topic/string callback/Lambda |
       max-qos := 1
       subscription-callbacks_.set topic (CallbackEntry_ callback max-qos)
@@ -101,7 +102,8 @@ class Client:
   If $background is true, then the handler task won't keep the program running
     if it is the only task left.
 
-  The $on-error callback is called when an error occurs.
+  The $on-error callback is called when an error occurs. At this point the client is
+    closed. This includes the case where the $reconnection-strategy gave up.
     The error is passed as the first argument to the callback.
 
   The $catch-all-callback is called when a message is received for a topic for which
@@ -110,6 +112,9 @@ class Client:
   If a $reconnection-strategy is provided, uses it for reconnection attempts.
     Otherwise, uses the $TenaciousReconnectionStrategy with a delay of the number
     of attempts in seconds.
+
+  If the broker doesn't have a session for this client after a reconnect, then the client
+    subscribes to all its topics again. Messages that were published in the meantime are lost.
   */
   start -> none
       --options /SessionOptions
@@ -123,9 +128,17 @@ class Client:
     task --background=background::
       exception := catch --trace:
         client_.handle: handle-packet_ it --catch-all-callback=catch-all-callback
+      if not exception: exception = client_.failure_
       if exception: on-error.call exception
     client_.when-running:
       subscribe-all-callbacks_
+
+  /** All subscriptions as a list of $TopicQos. */
+  active-subscriptions_ -> List:
+    result := []
+    subscription-callbacks_.do: | topic/string callback-entry/CallbackEntry_ |
+      result.add (TopicQos topic --max-qos=callback-entry.max-qos)
+    return result
 
   /**
   Subscribes to all callbacks in the topic tree.
@@ -135,6 +148,10 @@ class Client:
       subscribe topic callback-entry.callback --max-qos=callback-entry.max-qos
 
   handle-packet_ packet/Packet --catch-all-callback/Lambda?:
+    // Read the payload before acking the packet. If the connection breaks in the
+    // middle of the payload, then the broker has to send the packet again.
+    if packet is PublishPacket: (packet as PublishPacket).payload
+
     // We ack the packet as soon as we call the registered callback.
     // This ensures that packets are acked in order (as required by the MQTT protocol).
     // It does not guarantee that the packet was correctly handled. If the callback
