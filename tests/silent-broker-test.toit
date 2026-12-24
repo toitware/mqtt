@@ -8,6 +8,7 @@ import mqtt
 import mqtt.packets as mqtt
 
 import .scripted-broker
+import .transport
 
 /**
 Tests that the client notices when the broker doesn't respond anymore, although
@@ -23,6 +24,7 @@ main:
   test-blocked-write
   test-slow-handler
   test-idle
+  test-slow-write
 
 start broker/ScriptedBroker --routes/Map={:} -> mqtt.Client:
   client := mqtt.Client --host="localhost" --port=broker.port --logger=LOGGER --routes=routes
@@ -95,6 +97,25 @@ test-idle:
   client := start broker
   sleep KEEP-ALIVE * 10
   expect 6 <= ping-count <= 10
+  expect-equals 1 broker.connection-count
+  client.close
+  broker.close
+
+/** The write of a ping returns after the broker has already responded. */
+test-slow-write:
+  broker := ScriptedBroker:: | connection/ScriptedConnection |
+    connection.accept
+    connection.serve
+  transport := CallbackTestTransport
+      mqtt.TcpTransport --host="localhost" --port=broker.port
+  transport.on-after-write = :: | _ _ | sleep --ms=20
+  client := mqtt.Client --transport=transport --logger=LOGGER
+  options := mqtt.SessionOptions --client-id="client" --keep-alive=KEEP-ALIVE
+  strategy := mqtt.TenaciousReconnectionStrategy
+      --logger=LOGGER
+      --delay-lambda=:: Duration --ms=10
+  client.start --options=options --background --reconnection-strategy=strategy
+  sleep KEEP-ALIVE * 6
   expect-equals 1 broker.connection-count
   client.close
   broker.close

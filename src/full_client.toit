@@ -27,7 +27,7 @@ class ActivityChecker_:
 
   connection_ /Connection_
   keep-alive_ /Duration
-  /** When the last ping was sent, or null if the broker responded since then. */
+  /** When we started to send the last ping, or null if the broker responded since then. */
   ping-sent-us_ /int? := null
 
   constructor .connection_ --keep-alive/Duration:
@@ -68,9 +68,11 @@ class ActivityChecker_:
         connection_.close --reason=NO-RESPONSE_
       return keep-alive_
 
+    // Use the time before the write. The response can arrive before the write returns. The reader
+    // would then already wait for the next packet, and we would miss the response.
     connection_.write PingReqPacket
     // If the user is still handling a packet, then the response can't be seen.
-    if transport.is-reading: ping-sent-us_ = Time.monotonic-us
+    if transport.is-reading: ping-sent-us_ = now
     return keep-alive_
 
   run:
