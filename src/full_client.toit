@@ -1367,9 +1367,10 @@ class FullClient:
           // The broker doesn't have our subscriptions anymore. This happens for clean
           // sessions, or if the broker was restarted.
           if had-session == false and not is-initial-connection and active-subscriptions_:
-            topics := active-subscriptions_.call
-            if not topics.is-empty:
-              connection_.write (SubscribePacket topics --packet-id=session_.next-packet-id)
+            // Use one packet for each topic, like when the client starts. Some brokers limit
+            // the number of topics in a packet. For example, AWS IoT only accepts 8.
+            active-subscriptions_.call.do: | topic/TopicQos |
+              connection_.write (SubscribePacket [topic] --packet-id=session_.next-packet-id)
 
           session_.do --pending: | persisted/PersistedPacket |
             packet-id := persisted.packet-id
