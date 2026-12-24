@@ -24,6 +24,7 @@ main:
   test-no-pings
   test-close-without-response
   test-close-in-canceled-task
+  test-close-while-receiving
 
 start broker/ScriptedBroker --errors/List=[] --keep-alive/Duration=(Duration --s=60) -> mqtt.SimpleClient:
   client := mqtt.SimpleClient --host="localhost" --port=broker.port --logger=LOGGER
@@ -133,3 +134,19 @@ test-close-in-canceled-task:
   wait-until --timeout=TIMEOUT: client.state_ == mqtt.SimpleClient.STATE-CLOSED_
   expect has-received-disconnect
   expect-closed client broker
+
+/** The user closes the client while it receives messages. That's not an error. */
+test-close-while-receiving:
+  10.repeat: | i/int |
+    errors := []
+    broker := ScriptedBroker:: | connection/ScriptedConnection |
+      connection.accept
+      2_000.repeat:
+        connection.write
+            mqtt.PublishPacket "topic" (ByteArray 1000) --qos=1 --retain=false --packet-id=it + 1
+    client := start broker --errors=errors
+    sleep --ms=i
+    client.close --force
+    expect-closed client broker
+    sleep --ms=10
+    expect-equals [] errors

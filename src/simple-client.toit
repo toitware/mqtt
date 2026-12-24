@@ -147,6 +147,9 @@ class SimpleClient:
   No further packet is sent or received at this point.
   */
   close --force/bool=false -> none:
+    // From now on, broken connections are expected and not errors.
+    if state_ != STATE-CLOSED_: on-error_ = null
+
     if state_ == STATE-CREATED_:
       // We are not connected yet, so we can just tear down.
       tear-down_
