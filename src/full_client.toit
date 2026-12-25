@@ -59,7 +59,7 @@ class ActivityChecker_:
         sleep duration
       // If there isn't enough memory, then the calls above fail without ever letting other
       // tasks run. Only these can release memory.
-      if exception: yield
+      if exception: catch: yield
 
 /**
 A connection to the broker.
@@ -1388,7 +1388,7 @@ class FullClient:
         //   client is still there. Give other tasks the chance to release memory.
         if is-exception and attempts < MAX-RELEASE-ATTEMPTS_ and is-memory-error_ exception.value:
           attempts++
-          if (catch: critical-do --no-respect-deadline: sleep --ms=10): yield
+          if (catch: critical-do --no-respect-deadline: sleep --ms=10): catch: yield
           continue
 
   /**
