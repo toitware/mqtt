@@ -93,7 +93,7 @@ class CachedPayloadStore implements PayloadStore:
 
   /** Adds the $bytes to the cache, unless there isn't enough memory for them. */
   try-cache_ key/int bytes/ByteArray:
-    catch --unwind=(: not is-out-of-memory_ it): cache_ key bytes
+    catch --unwind=(: not is-memory-error_ it): cache_ key bytes
 
   cache_ key/int bytes/ByteArray:
     if cache_.contains key:

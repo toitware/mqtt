@@ -31,5 +31,23 @@ Whether the $failure is a failed allocation.
 Running out of memory is often temporary. For example, a TLS handshake needs a lot of
   memory for a short time. It doesn't mean that a packet or the storage is broken.
 */
-is-out-of-memory_ failure/any -> bool:
+is-memory-error_ failure/any -> bool:
   return failure == "ALLOCATION_FAILED" or failure == "OUT_OF_MEMORY" or failure == "MALLOC_FAILED"
+
+MAX-MEMORY-ATTEMPTS_ ::= 200
+
+/**
+Calls the $block, and calls it again if there isn't enough memory.
+
+Waits in between, so that other tasks can release memory. Gives up after a few seconds.
+Returns the exception of the last call, or null.
+
+Use this for everything that must not be skipped, like closing a connection, or
+  telling the owner of a task that it ended.
+*/
+retry-out-of-memory_ [block] -> any:
+  attempts := 0
+  while true:
+    failure := catch: block.call
+    if not is-memory-error_ failure or attempts++ >= MAX-MEMORY-ATTEMPTS_: return failure
+    if (catch: critical-do --no-respect-deadline: sleep --ms=10): yield

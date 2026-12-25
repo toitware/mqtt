@@ -52,7 +52,7 @@ class Wire:
       if frame.try-ensure-buffered 1: throw "trailing packet bytes"
       validate_ result body
     if failure:
-      if is-out-of-memory_ failure: throw failure
+      if is-memory-error_ failure: throw failure
       throw (ProtocolError failure)
     return result
 

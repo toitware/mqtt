@@ -114,6 +114,89 @@ out-of-memory-is-retried:
   client.close --force
   client.wait-closed
 
+class FailingLink implements mqtt.Link:
+  wrapped/mqtt.Link
+  failures/int := 0
+  constructor .wrapped:
+  read -> ByteArray?: return wrapped.read
+  write bytes/ByteArray -> int: return wrapped.write bytes
+  close -> none:
+    if failures > 0:
+      failures--
+      throw "OUT_OF_MEMORY"
+    wrapped.close
+
+class FailingRetry extends mqtt.RetryPolicy:
+  failures/int := 2
+  constructor:
+    super --initial-delay=Duration.ZERO --maximum-delay=Duration.ZERO
+  delay failure/any attempt/int -> Duration?:
+    if failures > 0:
+      failures--
+      throw "OUT_OF_MEMORY"
+    return super failure attempt
+
+class FailingClient extends mqtt.Client:
+  failures/int := 1
+  constructor connector/mqtt.Connector:
+    super --connector=connector
+        --options=(mqtt.SessionOptions --client-id="fault-test" --keep-alive=Duration.ZERO)
+        --retry=(mqtt.RetryPolicy --initial-delay=Duration.ZERO --maximum-delay=Duration.ZERO)
+  allocate-id_ -> int:
+    if failures > 0:
+      failures--
+      throw "OUT_OF_MEMORY"
+    return super
+
+/** The connection is closed, and the client tells everybody that it is closed. */
+out-of-memory-while-closing:
+  peer := Peer
+  link := FailingLink peer.client-link
+  connector := ScriptConnector
+  connector.links.add link
+  client := new-client connector
+  client.start
+  peer.accept
+  client.wait-connected
+  link.failures = 2
+  client.close --force
+  with-timeout --ms=5_000: client.wait-closed
+  expect-equals 0 link.failures
+  expect-null (peer.receive)
+
+/** An exception outside of a connection attempt would end the program. */
+out-of-memory-between-attempts:
+  peers := [Peer, Peer]
+  connector := ScriptConnector
+  peers.do: connector.links.add it.client-link
+  client := new-client connector --retry=FailingRetry
+  client.start
+  peers[0].accept
+  client.wait-connected
+  peers[0].close
+  with-timeout --ms=5_000: peers[1].accept
+  client.close --force
+  client.wait-closed
+
+/** A message that was taken from the queue, but couldn't be sent, isn't lost. */
+out-of-memory-before-sending:
+  peers := [Peer, Peer]
+  connector := ScriptConnector
+  peers.do: connector.links.add it.client-link
+  client := FailingClient connector
+  client.start
+  peers[0].accept
+  client.wait-connected
+  receipt := client.publish "x" #[42]
+  expect-null peers[0].receive
+  peers[1].accept
+  packet := (with-timeout --ms=5_000: peers[1].receive) as PublishPacket
+  expect-equals #[42] packet.payload
+  peers[1].send (PubAckPacket --packet-id=packet.packet-id)
+  receipt.wait
+  client.close --force
+  client.wait-closed
+
 close-interrupts-backoff:
   connector := Offline
   client := new-client connector --retry=(mqtt.RetryPolicy --initial-delay=(Duration --h=1)
@@ -188,6 +271,9 @@ main:
     ack-before-write-returns
     ambiguous-write-is-replayed
     out-of-memory-is-retried
+    out-of-memory-while-closing
+    out-of-memory-between-attempts
+    out-of-memory-before-sending
     close-interrupts-backoff
     retry-exhaustion-fails-queued-work
     authentication-is-not-retried

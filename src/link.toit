@@ -70,8 +70,8 @@ class TcpConnector implements Connector:
     finally:
       if not success:
         critical-do:
-          if socket: catch: socket.close
-          if network: catch: network.close
+          if socket: retry-out-of-memory_: socket.close
+          if network: retry-out-of-memory_: network.close
 
 /** Adapts a socket, optionally taking ownership of its network interface. */
 class SocketLink implements Link:
@@ -86,8 +86,8 @@ class SocketLink implements Link:
   close -> none:
     if closed_: return
     closed_ = true
-    catch: socket_.close
-    if network_: catch: network_.close
+    retry-out-of-memory_: socket_.close
+    if network_: retry-out-of-memory_: network_.close
 
 /** Adapts a listening socket; its network interface remains owned by the caller. */
 class TcpListener implements Listener:
