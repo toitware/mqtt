@@ -111,8 +111,17 @@ class ReconnectingTransport_ extends TcpTransport:
     super
     // Only close the network if we were the ones who opened it.
     if open_ and network_:
-      network_.close
+      // Clear the field first. Another task could reconnect, and thus open a new
+      // network, while this one is closing.
+      network := network_
       network_ = null
+      is-done := false
+      try:
+        network.close
+        is-done = true
+      finally:
+        // If there wasn't enough memory, then the next call must still find the network.
+        if not is-done and not network_: network_ = network
 
   reconnect:
     if not network_: network_ = open_.call

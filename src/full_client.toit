@@ -54,9 +54,12 @@ class ActivityChecker_:
 
   run:
     while not Task.current.is-canceled and not connection_.is-closed:
-      catch:
+      exception := catch:
         duration := check
         sleep duration
+      // If there isn't enough memory, then the calls above fail without ever letting other
+      // tasks run. Only these can release memory.
+      if exception: catch: yield
 
 /**
 A connection to the broker.
@@ -173,12 +176,15 @@ class Connection_:
   */
   close --reason=null:
     if is-closed: return
-    logger_.debug "closing connection" --tags={"reason": reason}
     assert: closing-reason_ == null
-    critical-do:
+    // The deadline of the task may already have passed. We still need to close
+    // the transport completely.
+    critical-do --no-respect-deadline:
       closing-reason_ = reason
       // By setting the state to closed we quell any error messages from disconnecting the transport.
       state_ = STATE-CLOSED_
+      // Needs memory, which must not keep the connection open.
+      catch: logger_.debug "closing connection" --tags={"reason": reason}
       if activity-task_:
         activity-task_.cancel
         activity-task_ = null
@@ -826,6 +832,9 @@ class FullClient:
   /** The client is closed. */
   static STATE-CLOSED_ ::= 6
 
+  /** How often the client tries to release its connection if there isn't enough memory. */
+  static MAX-RELEASE-ATTEMPTS_ ::= 100
+
   state_ /int := STATE-CREATED_
 
   transport_ /ActivityMonitoringTransport_ := ?
@@ -1035,6 +1044,17 @@ class FullClient:
 
     state_ = STATE-DISCONNECTED_
 
+    // The user might call close in a `finally` clause of a canceled task. We have to
+    // finish, as there won't be another chance to do so.
+    is-done := false
+    try:
+      critical-do: send-disconnect_
+      is-done = true
+    finally:
+      // The deadline of the task has passed. Don't leave a half-closed client behind.
+      if not is-done and state_ == STATE-DISCONNECTED_: close-force_
+
+  send-disconnect_ -> none:
     // We might be calling close from within the reconnection-strategy's callback.
     // If the connection is currently not alive simply force-close.
     if not connection_.is-alive:
@@ -1050,10 +1070,12 @@ class FullClient:
       // Otherwise we might not send a disconnect, even though we just reconnected (or are
       // reconnecting).
       connecting_.do:
-        if connection_.is-alive:
-          connection_.write DisconnectPacket
-        else:
-          close-force_
+        // The client could have been closed while we were waiting.
+        if state_ == STATE-CLOSING_ or state_ == STATE-CLOSED_ : return
+
+        // If the connection breaks while writing, then there is nobody to tell anymore.
+        if connection_.is-alive: catch: connection_.write DisconnectPacket
+        if not connection_.is-alive: close-force_
 
   /**
   Forcefully closes the client.
@@ -1066,11 +1088,12 @@ class FullClient:
 
     state_ = STATE-CLOSING_
 
-    reconnection-strategy_.close
+    critical-do --no-respect-deadline:
+      reconnection-strategy_.close
 
-    // Shut down the connection, which will lead to the $handle method returning
-    //   which will then tear down the client.
-    connection_.close
+      // Shut down the connection, which will lead to the $handle method returning
+      //   which will then tear down the client.
+      connection_.close
 
   /**
   Whether the client is disconnected, closing or closed.
@@ -1120,7 +1143,9 @@ class FullClient:
     if qos == 0:
       send-publish_ topic byte-array-payload --packet-id=null --qos=qos --retain=retain
     else if  qos == 1:
-      ack-received-signal_.wait: session_.pending-count < session_.options.max-inflight
+      ack-received-signal_.wait:
+        is-closed or session_.pending-count < session_.options.max-inflight
+      if is-closed: throw CLIENT-CLOSED-EXCEPTION
       packet-id := session_.next-packet-id
       // We need to tell the session_ to keep acks for this packet id before we
       // call 'set_pending_ack'. Otherwise we have a race condition where the
@@ -1292,6 +1317,11 @@ class FullClient:
             --is-initial-connection = is-initial-connection
             --reconnect-transport = :
               transport_.reconnect
+              if state_ == STATE-CLOSING_ or state_ == STATE-CLOSED_:
+                // The client was closed while the transport was connecting. Nobody else
+                // knows about the new connection.
+                transport_.close
+                throw CLIENT-CLOSED-EXCEPTION
               connection_ = Connection_ transport_
                   --keep-alive=session_.options.keep-alive
                   --logger=logger_
@@ -1346,8 +1376,33 @@ class FullClient:
           close --force
   /** Tears down the client. */
   tear-down_:
-    critical-do:
-      state_ = STATE-CLOSED_
+    state_ = STATE-CLOSED_
+    attempts := 0
+    while true:
+      try:
+        release_
+        return
+      finally: | is-exception exception |
+        // The client often ends because there isn't enough memory, and closing needs some,
+        //   too. Nobody closes the connection later, and the broker would think that the
+        //   client is still there. Give other tasks the chance to release memory.
+        if is-exception and attempts < MAX-RELEASE-ATTEMPTS_ and is-memory-error_ exception.value:
+          attempts++
+          if (catch: critical-do --no-respect-deadline: sleep --ms=10): catch: yield
+          continue
+
+  /**
+  Releases everything the client uses.
+  If this throws because there isn't enough memory, it can be called again.
+  */
+  release_ -> none:
+    critical-do --no-respect-deadline:
       if reconnection-strategy_: reconnection-strategy_.close
-      connection_.close
+      if connection_: connection_.close
       if not handling-latch_.has-value: handling-latch_.set false
+      // Wake up tasks that are waiting to publish.
+      ack-received-signal_.raise
+      // Always close the transport. If there is no connection (when $connect was never
+      //   called), or if the last attempt to connect failed, then nothing else does it.
+      // The same is true if there wasn't enough memory when the connection closed it.
+      catch --unwind=(: is-memory-error_ it): transport_.close
