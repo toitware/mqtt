@@ -35,6 +35,8 @@ class ScriptedBroker:
     task_ = task --background::
       while true:
         socket := server_.accept
+        // Old SDKs (for example v2.0.0-alpha.170) sometimes return null.
+        if not socket: continue
         socket.no-delay = true
         connection := ScriptedConnection socket connection-count++
         open-count++
