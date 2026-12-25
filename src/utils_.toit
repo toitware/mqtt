@@ -29,3 +29,8 @@ refused-reason-for-return-code_ return-code/int -> string:
     refused-reason = "NOT_AUTHORIZED"
   return refused-reason
 
+/** Whether the $exception was thrown because there wasn't enough memory. */
+is-memory-error_ exception/any -> bool:
+  return exception == "OUT_OF_MEMORY"
+      or exception == "ALLOCATION_FAILED"
+      or exception == "MALLOC_FAILED"

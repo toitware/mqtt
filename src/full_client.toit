@@ -54,9 +54,12 @@ class ActivityChecker_:
 
   run:
     while not Task.current.is-canceled and not connection_.is-closed:
-      catch:
+      exception := catch:
         duration := check
         sleep duration
+      // If there isn't enough memory, then the calls above fail without ever letting other
+      // tasks run. Only these can release memory.
+      if exception: yield
 
 /**
 A connection to the broker.
@@ -173,7 +176,6 @@ class Connection_:
   */
   close --reason=null:
     if is-closed: return
-    logger_.debug "closing connection" --tags={"reason": reason}
     assert: closing-reason_ == null
     // The deadline of the task may already have passed. We still need to close
     // the transport completely.
@@ -181,6 +183,8 @@ class Connection_:
       closing-reason_ = reason
       // By setting the state to closed we quell any error messages from disconnecting the transport.
       state_ = STATE-CLOSED_
+      // Needs memory, which must not keep the connection open.
+      catch: logger_.debug "closing connection" --tags={"reason": reason}
       if activity-task_:
         activity-task_.cancel
         activity-task_ = null
@@ -828,6 +832,9 @@ class FullClient:
   /** The client is closed. */
   static STATE-CLOSED_ ::= 6
 
+  /** How often the client tries to release its connection if there isn't enough memory. */
+  static MAX-RELEASE-ATTEMPTS_ ::= 100
+
   state_ /int := STATE-CREATED_
 
   transport_ /ActivityMonitoringTransport_ := ?
@@ -1369,13 +1376,33 @@ class FullClient:
           close --force
   /** Tears down the client. */
   tear-down_:
+    state_ = STATE-CLOSED_
+    attempts := 0
+    while true:
+      try:
+        release_
+        return
+      finally: | is-exception exception |
+        // The client often ends because there isn't enough memory, and closing needs some,
+        //   too. Nobody closes the connection later, and the broker would think that the
+        //   client is still there. Give other tasks the chance to release memory.
+        if is-exception and attempts < MAX-RELEASE-ATTEMPTS_ and is-memory-error_ exception.value:
+          attempts++
+          if (catch: critical-do --no-respect-deadline: sleep --ms=10): yield
+          continue
+
+  /**
+  Releases everything the client uses.
+  If this throws because there isn't enough memory, it can be called again.
+  */
+  release_ -> none:
     critical-do --no-respect-deadline:
-      state_ = STATE-CLOSED_
       if reconnection-strategy_: reconnection-strategy_.close
       if connection_: connection_.close
-      // Always close the transport. If there is no connection (when $connect was never
-      //   called), or if the last attempt to connect failed, then nothing else does it.
-      catch: transport_.close
       if not handling-latch_.has-value: handling-latch_.set false
       // Wake up tasks that are waiting to publish.
       ack-received-signal_.raise
+      // Always close the transport. If there is no connection (when $connect was never
+      //   called), or if the last attempt to connect failed, then nothing else does it.
+      // The same is true if there wasn't enough memory when the connection closed it.
+      catch --unwind=(: is-memory-error_ it): transport_.close
