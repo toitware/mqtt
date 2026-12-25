@@ -50,4 +50,4 @@ retry-out-of-memory_ [block] -> any:
   while true:
     failure := catch: block.call
     if not is-memory-error_ failure or attempts++ >= MAX-MEMORY-ATTEMPTS_: return failure
-    if (catch: critical-do --no-respect-deadline: sleep --ms=10): yield
+    if (catch: critical-do --no-respect-deadline: sleep --ms=10): catch: yield
