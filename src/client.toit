@@ -40,6 +40,8 @@ class Client:
   reader_/Task? := null
   connection_/PacketConnection_? := null
   connected-since_/int? := null
+  /** The operation that was taken from the queue, but isn't in $pending_ yet. */
+  unsent_/Operation_? := null
 
   constructor --connector/Connector --options/SessionOptions
       --retry/RetryPolicy=RetryPolicy
@@ -82,8 +84,10 @@ class Client:
   /** Starts the lifetime owner. Call exactly once. */
   start -> none:
     if started_: throw "ALREADY_STARTED"
-    started_ = true
+    // In this order, so that the client can still be started or closed if there isn't
+    // enough memory for the task.
     owner_ = task --background:: run_
+    started_ = true
 
   /** Waits for an online connection, or throws if the client stops. */
   wait-connected -> none:
@@ -173,38 +177,53 @@ class Client:
 
   run_:
     terminal/any := null
-    attempt := 0
     try:
-      while not state_.stopping:
-        state_.begin-attempt
-        failure := catch: connect-and-run_
-        if state_.stopping: break
-        if not failure: failure = ConnectionError "CONNECTION_CLOSED" null
-        if connected-since_ and Time.monotonic-us - connected-since_ >= retry_.stable-after.in-us:
-          attempt = 0
-        connected-since_ = null
-        state_.record-failure failure
-        delay := retry_.delay failure attempt++
-        if delay == null:
-          terminal = failure
-          break
-        sleep delay
+      // Nobody catches an exception of this task. It would end the program.
+      failure := catch: terminal = run-attempts_
+      if failure: terminal = failure
     finally:
       // Also runs when close cancels a connecting or sleeping owner.
-      critical-do:
-        release-connection_
-        state_.finish --failure=terminal
+      // Without 'finish', other tasks would wait for this client forever.
+      critical-do --no-respect-deadline:
+        retry-out-of-memory_: release-connection_
+        retry-out-of-memory_: state_.finish --failure=terminal
         pending_.clear
         subscriptions_.clear
+        unsent_ = null
         owner_ = null
 
+  /** Connects until the client is closed. Returns the failure if it can't connect anymore. */
+  run-attempts_ -> any:
+    attempt := 0
+    while not state_.stopping:
+      failure := catch:
+        state_.begin-attempt
+        connect-and-run_
+      if state_.stopping: break
+      if connected-since_ and Time.monotonic-us - connected-since_ >= retry_.stable-after.in-us:
+        attempt = 0
+      connected-since_ = null
+      delay/Duration? := null
+      bookkeeping-failure := retry-out-of-memory_:
+        // Closing the connection releases memory, and accepted operations stay pending.
+        if is-memory-error_ failure: failure = ConnectionError "OUT_OF_MEMORY" failure
+        if not failure: failure = ConnectionError "CONNECTION_CLOSED" null
+        state_.record-failure failure
+        delay = retry_.delay failure attempt
+      if bookkeeping-failure: return bookkeeping-failure
+      attempt++
+      if not delay: return failure
+      retry-out-of-memory_: sleep delay
+    return null
+
   connect-and-run_:
+    link/Link? := null
     try:
-      link/Link? := null
       failure := catch:
         with-timeout timeout_: link = connector_.open
       if failure: throw (ConnectionError "CONNECT_FAILED" failure)
       connection_ = PacketConnection_ link wire_ --write-timeout=timeout_
+      link = null  // Now owned by the connection.
       generation_++
       response/Packet? := null
       failure = catch:
@@ -231,8 +250,9 @@ class Client:
         if keepalive.ping-due Time.monotonic-us:
           connection_.write PingReqPacket
           keepalive.wrote Time.monotonic-us --ping
-        event := state_.next --deadline=keepalive.next-deadline
+        event := unsent_ or (state_.next --deadline=keepalive.next-deadline)
         if event is Operation_:
+          unsent_ = event
           send-operation_ event keepalive
         else if event is PacketEvent_:
           received := event as PacketEvent_
@@ -242,7 +262,9 @@ class Client:
           handle-packet_ received.packet keepalive
       connection_.write DisconnectPacket
     finally:
-      critical-do: release-connection_
+      critical-do --no-respect-deadline:
+        if link: retry-out-of-memory_: link.close
+        retry-out-of-memory_: release-connection_
 
   start-reader_ connection/PacketConnection_ generation/int:
     reader_ = task --background::
@@ -250,7 +272,9 @@ class Client:
         packet/Packet? := null
         failure := catch: packet = connection.read
         if Task.current.is-canceled: break
-        state_.received (PacketEvent_ generation packet --failure=failure)
+        // The owner waits for this event.
+        retry-out-of-memory_:
+          state_.received (PacketEvent_ generation packet --failure=failure)
         if failure or not packet: break
 
   release-connection_:
@@ -271,32 +295,39 @@ class Client:
 
   send-operation_ operation/Operation_ keepalive/KeepAlive_:
     packet := operation.packet
+    id/int := ?
     if packet is PublishPacket:
       publish := packet as PublishPacket
       if publish.qos == 0:
         // QoS 0 has no retry receipt: a failed write is an uncertain delivery.
         failure := catch: connection_.write packet
         state_.complete operation --failure=failure
+        if operation == unsent_: unsent_ = null
         if failure: throw failure
         keepalive.wrote Time.monotonic-us
         return
       packet = publish.with --packet-id=allocate-id_
-      pending_[(packet as PublishPacket).packet-id] = operation
+      id = (packet as PublishPacket).packet-id
     else if packet is SubscribePacket:
       subscribe := packet as SubscribePacket
       filter := subscribe.topics.first.topic
       if not subscriptions_.contains filter and subscriptions_.size >= max-subscriptions_:
         state_.complete operation --failure=(CapacityError "subscriptions")
+        if operation == unsent_: unsent_ = null
         return
       subscriptions_[filter] = subscribe.topics.first.max-qos
       packet = SubscribePacket subscribe.topics --packet-id=allocate-id_
-      pending_[(packet as SubscribePacket).packet-id] = operation
+      id = (packet as SubscribePacket).packet-id
     else:
       unsubscribe := packet as UnsubscribePacket
       subscriptions_.remove unsubscribe.topics.first
       packet = UnsubscribePacket unsubscribe.topics --packet-id=allocate-id_
-      pending_[(packet as UnsubscribePacket).packet-id] = operation
+      id = (packet as UnsubscribePacket).packet-id
+    // If there isn't enough memory for one of the steps so far, then the operation is
+    // still in $unsent_, and the next connection sends it.
     operation.packet = packet
+    pending_[id] = operation
+    if operation == unsent_: unsent_ = null
     connection_.write packet
     keepalive.wrote Time.monotonic-us
 

@@ -51,7 +51,9 @@ class Wire:
       if result is PublishPacket: (result as PublishPacket).payload
       if frame.try-ensure-buffered 1: throw "trailing packet bytes"
       validate_ result body
-    if failure: throw (ProtocolError failure)
+    if failure:
+      if is-memory-error_ failure: throw failure
+      throw (ProtocolError failure)
     return result
 
   encode packet/Packet -> ByteArray:

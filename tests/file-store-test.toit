@@ -5,6 +5,7 @@
 import expect show *
 import host.file
 import host.directory
+import system
 import mqtt.file-payload-store show *
 import mqtt.payload-store show *
 import mqtt.packets show *
@@ -58,7 +59,23 @@ background-storage-failure-stops-broker:
   expect-equals "SD_REMOVED" failure.cause
   expect-identical failure (catch: broker.wait-closed)
 
+/** The cache is optional. If there is no memory for it, then the bytes come from the store. */
+low-memory-disables-cache:
+  store := CachedPayloadStore MemoryPayloadStore --ram-bytes=400_000
+  payload := ByteArray 400_000
+  // Enough for a single copy.
+  used := (system.process-stats --gc)[system.STATS-INDEX-ALLOCATED-MEMORY]
+  set-max-heap-size_ used + 600_000
+  try:
+    store.put 1 payload
+    expect-equals 0 store.cached-bytes
+  finally:
+    set-max-heap-size_ 0
+  expect-equals 400_000 (store.get 1).size
+  expect-equals 400_000 store.cached-bytes
+
 main:
+  low-memory-disables-cache
   with-timeout --ms=5_000: background-storage-failure-stops-broker
   path := directory.mkdtemp "/tmp/mqtt-store-"
   try:
