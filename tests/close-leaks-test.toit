@@ -13,6 +13,7 @@ import net.tcp
 import net.udp
 
 import .scripted-broker
+import .transport
 
 /**
 Tests that a closed client doesn't leave connections, networks, or blocked
@@ -65,6 +66,7 @@ main:
   test-close-in-canceled-task --force
   test-close-with-timeout
   test-close-during-reconnect
+  test-slow-disconnect
 
 start broker/ScriptedBroker -> mqtt.Client
     --reconnection-strategy/mqtt.ReconnectionStrategy?=null
@@ -180,3 +182,16 @@ test-close-during-reconnect:
     sleep --ms=10 + delay
     client.close
     wait-until-released broker client
+
+/** The broker closes the connection before the write of the disconnect packet returns. */
+test-slow-disconnect:
+  broker := ScriptedBroker:: | connection/ScriptedConnection |
+    connection.accept
+    connection.serve
+  transport := CallbackTestTransport (mqtt.TcpTransport --host="localhost" --port=broker.port)
+  client := mqtt.Client --transport=transport --logger=LOGGER
+  client.start --client-id="client" --background
+  transport.on-after-write = :: sleep --ms=50
+  client.close
+  expect client.is-closed
+  wait-until-released broker client

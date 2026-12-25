@@ -1068,7 +1068,8 @@ class FullClient:
 
         // If the connection breaks while writing, then there is nobody to tell anymore.
         if connection_.is-alive: catch: connection_.write DisconnectPacket
-        if not connection_.is-alive: close-force_
+        // If the broker was faster, then the client is already closed.
+        if state_ == STATE-DISCONNECTED_ and not connection_.is-alive: close-force_
 
   /**
   Forcefully closes the client.
