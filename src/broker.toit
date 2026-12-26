@@ -144,7 +144,7 @@ class Session_:
   constructor .client-id --logger/log.Logger --.broker/Broker --.clean-session/bool:
     logger_ = logger
 
-  run connection/Connection_ --keep-alive/Duration --last-will/LastWill?:
+  run connection/Connection_ --connack/ConnAckPacket --keep-alive/Duration --last-will/LastWill?:
     // Note that there could be a race condition here:
     // If there are multiple requests for the same client, then we might be
     // in the process of closing, while another task enters here.
@@ -176,12 +176,16 @@ class Session_:
 
     writer-task_ = task::
       exception := catch --trace:
+        // The CONNACK packet must be the first one. If the client is already gone,
+        // then the reader task notices it, and ends the session.
+        connection.write connack
+
         if not waiting-for-ack_.is-empty:
           // The acknowledgments that arrive while we are sending change the map.
           waiting-for-ack_.values.do: | packet/PublishPacket |
             if not waiting-for-ack_.contains packet.packet-id: continue.do
             duped := packet.with --duplicate=true
-            connection_.write duped
+            connection.write duped
 
         while true:
           packet := queued_.next
@@ -191,7 +195,7 @@ class Session_:
             if publish.qos > 0:
               waiting-for-ack_[publish.packet-id] = publish
 
-          connection_.write packet
+          connection.write packet
       logger_.info "client $client-id writer task closed with $queued_.size messages pending"
 
   handle packet/Packet:
@@ -410,17 +414,19 @@ class Broker:
             sessions_[connect.client-id] = session
             session-present = false
 
-          // The CONNACK packet must be the first one. Once the session runs, it sends
-          // the messages that are still queued.
           connack = ConnAckPacket --session-present=session-present --return-code=0x00
-          connection.write connack
-
-          session.run connection --keep-alive=connect.keep-alive --last-will=connect.last-will
 
           // Currently we always succeed the connection, so the following 'if' never triggers.
           if connack.return-code != 0:
+            connection.write connack
             connection.close
             continue.listen
+
+          // The session sends the CONNACK packet.
+          session.run connection
+              --connack=connack
+              --keep-alive=connect.keep-alive
+              --last-will=connect.last-will
     finally:
       publish-task.cancel
 

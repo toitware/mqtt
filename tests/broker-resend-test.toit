@@ -13,6 +13,9 @@ import mqtt.packets as mqtt
 /**
 Tests that the broker sends all messages of a session again when its client
   reconnects, also if acknowledgments arrive while it is still sending.
+
+Also tests the start of a connection: the client disappears, or it still has an
+  older connection.
 */
 
 LOGGER ::= log.default.with-level log.ERROR-LEVEL
@@ -21,6 +24,8 @@ MESSAGE-COUNT ::= 20
 main:
   with-timeout --ms=20_000:
     test-resend
+    test-client-is-gone
+    test-older-connection
 
 /** The client acknowledges messages while the broker is still sending older ones again. */
 test-resend:
@@ -41,6 +46,26 @@ test-resend:
   payloads := receive-messages client --acknowledge
   expect-list-equals (List MESSAGE-COUNT: it) payloads
 
+/** The client disappears before the broker has acknowledged the connection. */
+test-client-is-gone:
+  transport := FakeServerTransport
+  broker := start-broker transport
+  client := FakeClient
+  client.is-gone = true
+  transport.send-connect client "client" --clean-session
+  // The broker must release the connection and the session.
+  client.wait-until-closed
+  sleep --ms=20
+  expect broker.sessions_.is-empty
+
+/** The older connection must be closed before the broker acknowledges the new one. */
+test-older-connection:
+  transport := FakeServerTransport
+  start-broker transport
+  old := transport.connect "client" --no-clean-session
+  transport.connect "client" --no-clean-session
+  expect old.is-closed
+
 /** Receives $MESSAGE-COUNT messages and returns the first bytes of their payloads. */
 receive-messages client/FakeClient --acknowledge/bool=false -> List:
   result := []
@@ -54,9 +79,10 @@ receive-messages client/FakeClient --acknowledge/bool=false -> List:
         if acknowledge: client.send (mqtt.PubAckPacket --packet-id=publish.packet-id)
   return result
 
-start-broker transport/FakeServerTransport -> none:
-  task --background::
-    (broker.Broker transport --logger=LOGGER).start
+start-broker transport/FakeServerTransport -> broker.Broker:
+  result := broker.Broker transport --logger=LOGGER
+  task --background:: result.start
+  return result
 
 class FakeServerTransport implements broker.ServerTransport:
   connections_ ::= monitor.Channel 1
@@ -64,6 +90,12 @@ class FakeServerTransport implements broker.ServerTransport:
   /** Connects a client and waits until the broker has accepted it. */
   connect id/string --clean-session/bool=true -> FakeClient:
     client := FakeClient
+    send-connect client id --clean-session=clean-session
+    // The acknowledgment must come before any message.
+    expect (client.receive is mqtt.ConnAckPacket)
+    return client
+
+  send-connect client/FakeClient id/string --clean-session/bool -> none:
     connections_.send client
     client.send
         mqtt.ConnectPacket id
@@ -72,9 +104,6 @@ class FakeServerTransport implements broker.ServerTransport:
             --password=null
             --keep-alive=Duration.ZERO
             --last-will=null
-    // The acknowledgment must come before any message.
-    expect (client.receive is mqtt.ConnAckPacket)
-    return client
 
   listen callback/Lambda -> none:
     while true: callback.call (BrokerSide_ connections_.receive)
@@ -85,6 +114,14 @@ class FakeServerTransport implements broker.ServerTransport:
 class FakeClient extends io.Reader:
   to-broker_ ::= Pipe_
   from-broker_ ::= Pipe_
+  /** Whether the client has disappeared, so that the broker can't write anymore. */
+  is-gone/bool := false
+
+  is-closed -> bool:
+    return from-broker_.is-closed_
+
+  wait-until-closed -> none:
+    from-broker_.signal_.wait: is-closed
 
   send packet/mqtt.Packet -> none:
     to-broker_.write packet.serialize
@@ -106,6 +143,9 @@ class BrokerSide_ implements broker.BrokerTransport:
   write bytes/ByteArray -> int:
     // Like a socket that has to wait for space in its send buffer.
     sleep --ms=1
+    if client_.is-gone:
+      client_.to-broker_.close
+      throw "Broken pipe"
     client_.from-broker_.write bytes
     return bytes.size
 
