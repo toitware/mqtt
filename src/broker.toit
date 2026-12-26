@@ -177,7 +177,9 @@ class Session_:
     writer-task_ = task::
       exception := catch --trace:
         if not waiting-for-ack_.is-empty:
-          waiting-for-ack_.do --values: | packet/PublishPacket |
+          // The acknowledgments that arrive while we are sending change the map.
+          waiting-for-ack_.values.do: | packet/PublishPacket |
+            if not waiting-for-ack_.contains packet.packet-id: continue.do
             duped := packet.with --duplicate=true
             connection_.write duped
 
@@ -363,7 +365,8 @@ class Broker:
     publish-task := task --background::
       while true:
         packet := publish-channel_.next
-        sessions_.do  --values: | session |
+        // Clients can connect and disconnect while we are dispatching.
+        sessions_.values.do: | session |
           session.dispatch-incoming-publish packet
 
     try:
@@ -407,10 +410,12 @@ class Broker:
             sessions_[connect.client-id] = session
             session-present = false
 
-          session.run connection --keep-alive=connect.keep-alive --last-will=connect.last-will
+          // The CONNACK packet must be the first one. Once the session runs, it sends
+          // the messages that are still queued.
           connack = ConnAckPacket --session-present=session-present --return-code=0x00
-
           connection.write connack
+
+          session.run connection --keep-alive=connect.keep-alive --last-will=connect.last-will
 
           // Currently we always succeed the connection, so the following 'if' never triggers.
           if connack.return-code != 0:
