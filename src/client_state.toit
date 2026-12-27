@@ -217,6 +217,8 @@ monitor ClientState_:
     online_ = true
     status = "online"
 
+  is-online -> bool: return online_
+
   wait-online:
     await: stopping or online_
     check-open_

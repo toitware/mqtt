@@ -31,17 +31,22 @@ class Bytes:
 
   constructor .bytes_:
 
-  is-empty -> bool: return offset_ == bytes_.size
+  remaining -> int: return bytes_.size - offset_
+  is-empty -> bool: return remaining == 0
+
+  /** Whether the next bytes are the $prefix. Doesn't consume them. */
+  starts-with prefix/ByteArray -> bool:
+    return remaining >= prefix.size and bytes_[offset_..offset_ + prefix.size] == prefix
 
   /** Returns a view on the next $size bytes. */
   read size/int -> ByteArray:
-    if size > bytes_.size - offset_: throw "truncated packet"
+    if size > remaining: throw "truncated packet"
     start := offset_
     offset_ += size
     return bytes_[start..offset_]
 
   /** Returns a view on all remaining bytes. */
-  rest -> ByteArray: return read bytes_.size - offset_
+  rest -> ByteArray: return read remaining
 
   uint8 -> int: return (read 1)[0]
   uint16 -> int: return io.BIG-ENDIAN.uint16 (read 2) 0

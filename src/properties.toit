@@ -165,8 +165,10 @@ class Properties:
   operator [] id/int -> any:
     return values_.get id
 
+  is-empty -> bool: return values_.is-empty
+
   /** Whether the payload is UTF-8 text. */
-  is-text -> bool: return values_.get PAYLOAD-FORMAT --if-absent=(: 0) --if-present=: it == 1
+  is-text -> bool: return (values_.get PAYLOAD-FORMAT) == 1
 
   /** The time that the message is still useful for. Null if it doesn't expire. */
   expiry -> Duration?:
@@ -218,7 +220,7 @@ class Properties:
       SUBSCRIPTION-ID: null,
       TOPIC-ALIAS: null,
     }
-    if forwarded.values_.is-empty: return #[]
+    if forwarded.is-empty: return #[]
     buffer := io.Buffer
     forwarded.encode-to buffer
     return buffer.bytes
