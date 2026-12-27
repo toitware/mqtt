@@ -77,9 +77,9 @@ class Broker:
 
   If the $authenticate lambda is given, then it is called with the $ConnectPacket of each
     client, and returns whether the client is allowed to connect.
-  A client gets the session, and thus the messages, of its $ConnectPacket.client-id. If the
-    clients don't trust each other, then the lambda must also check that the username is allowed
-    to use this identifier. All clients can publish and subscribe to all topics.
+  A client gets the session, and thus the messages, of its $ConnectPacket.client-id. If there is
+    an $authenticate lambda, then the session belongs to the username, and the broker refuses
+    clients with a different one. All clients can publish and subscribe to all topics.
   The $wire_ and the $shared_ subscriptions are for brokers of other protocol versions.
   */
   constructor listener/Listener --limits/BrokerLimits=BrokerLimits
@@ -231,6 +231,10 @@ class Broker:
   authorize_ request/ConnectPacket connection/PacketConnection_ -> none:
     if authenticate_ and not authenticate_.call request: throw NotAuthorizedError_
 
+  /** The username that $authorize_ has checked, or null if there is none. */
+  owner_ request/ConnectPacket connection/PacketConnection_ -> string?:
+    return authenticate_ and request.username
+
   connack_ request/ConnectPacket attachment/Attachment_ connection/PacketConnection_ -> ConnAckPacket:
     return ConnAckPacket --session-present=attachment.resumed
 
@@ -272,6 +276,7 @@ class Broker:
         connection.wire = wire-for_ request
         authorize_ request connection
       client.attachment = state_.attach request connection Time.monotonic-us
+          --owner=(owner_ request connection)
     if failure:
       refusal := refusal_ request failure
       // The client might be gone. The first failure is the interesting one.

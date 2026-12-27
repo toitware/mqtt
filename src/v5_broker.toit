@@ -58,6 +58,9 @@ class Broker extends v3.Broker:
     $ConnectPacket. The $Authentication should then only accept the same user, since the client
     keeps its session. If the map isn't empty, but there is no $authenticate lambda, then
     all clients have to use one of these methods.
+  The broker doesn't know the user of a client that authenticates with one of these methods. If
+    these users don't trust each other, then the $Authentication must also check that the user is
+    allowed to have the $ConnectPacket.client-id. Otherwise they can take over sessions of each other.
 
   If $max-topic-aliases is greater than zero, then each client can replace that many topics
     with a number. The broker keeps these topics in memory for each connection, in
@@ -124,6 +127,10 @@ class Broker extends v3.Broker:
       if packet is not AuthPacket: throw (ProtocolError "expected AUTH")
       answer = authentication.continue_ (packet as AuthPacket)
     connection.authentication = authentication
+
+  owner_ request/ConnectPacket connection/PacketConnection_ -> string?:
+    // An authentication method doesn't check the username of the packet.
+    return connection.authentication ? null : super request connection
 
   handle-packet_ packet/Packet request/ConnectPacket session/BrokerSession_ generation/int
       connection/PacketConnection_ -> Packet?:

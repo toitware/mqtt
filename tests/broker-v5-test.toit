@@ -84,6 +84,42 @@ connack-has-the-limits:
     expect-equals 4096 properties[Properties.MAXIMUM-PACKET-SIZE]
     expect-not-null properties[Properties.ASSIGNED-CLIENT-ID]
 
+// Even an authenticated client must not get the messages of another one.
+sessions-belong-to-a-user:
+  [false, true].do: | is-checked/bool |
+    with-broker
+        --authenticate=(is-checked ? (:: it.username != "mallory") : null)
+        --authentication={"simple": :: AcceptAll}: | listener broker/Broker |
+      code := : | username/string? method/string? |
+        peer := Peer --wire=(WireV5 --max-packet-size=1000)
+        listener.add peer.client-link
+        peer.send
+            ConnectPacket "x" --clean-session --username=username --password=null
+                --keep-alive=Duration.ZERO
+                --last-will=null
+                --properties=(Properties.from-map {
+                  Properties.SESSION-EXPIRY: 100,
+                  Properties.AUTHENTICATION-METHOD: method,
+                })
+        (peer.receive as ConnAckPacket).return-code
+      if is-checked:
+        expect-equals 0 (code.call "alice" null)
+        expect-equals ReasonCode.CLIENT-ID-NOT-VALID (code.call "bob" null)
+        expect-equals ReasonCode.CLIENT-ID-NOT-VALID (code.call null null)
+        // The username isn't checked.
+        expect-equals ReasonCode.CLIENT-ID-NOT-VALID (code.call "alice" "simple")
+        expect-equals ReasonCode.NOT-AUTHORIZED (code.call "mallory" null)
+        expect-equals 0 (code.call "alice" null)
+        broker.expire-sessions --now=(Time.monotonic-us + (Duration --h=2).in-us)
+      else:
+        // Nobody has checked who the clients are.
+        expect-equals 0 (code.call "alice" "simple")
+        expect-equals 0 (code.call "bob" "simple")
+
+class AcceptAll implements Authentication:
+  respond data/ByteArray? -> ByteArray?: return null
+  result -> ByteArray?: return null
+
 // A client must not be able to keep its connection longer than the broker wants.
 idle-timeout-limits-the-keep-alive:
   with-broker --limits=(BrokerLimits --idle-timeout=(Duration --s=3)): | listener _ |
@@ -798,6 +834,7 @@ interrupted-end-of-session-is-finished-later:
 main:
   with-timeout --ms=50_000:
     connack-has-the-limits
+    sessions-belong-to-a-user
     idle-timeout-limits-the-keep-alive
     versions-exchange-messages
     properties-use-the-payload-budget

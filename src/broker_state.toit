@@ -105,6 +105,8 @@ class Subscription_:
 
 class BrokerSession_:
   id/string
+  /** The authenticated username of the client, if it has one. Nobody else can use the session. */
+  owner/string?
   /** How long the session survives without a connection. */
   expiry-us/int := 0
   /** The number of unacknowledged messages that the client accepts. */
@@ -122,7 +124,7 @@ class BrokerSession_:
   progress-at/int := 0
   will/StoredMessage_? := null
   will-delay-us/int := 0
-  constructor .id:
+  constructor .id --.owner:
 
   expires-at -> int: return disconnected-at + expiry-us
 
@@ -178,8 +180,10 @@ monitor BrokerState_:
 
   If the session has another connection, then the generation of that one isn't valid
     anymore. Its writer notices that, and closes it.
+
+  Throws if the session belongs to a different $owner.
   */
-  attach request/ConnectPacket connection/PacketConnection_ now/int -> Attachment_:
+  attach request/ConnectPacket connection/PacketConnection_ now/int --owner/string?=null -> Attachment_:
     expire_ now
     id := request.client-id
     if id.size > limits_.client-id-bytes: throw (IdentifierError "too long")
@@ -189,6 +193,7 @@ monitor BrokerState_:
         id = "anonymous-$Uuid.random"
         if not sessions_.contains id: break
     session/BrokerSession_? := sessions_.get id
+    if session and session.owner != owner: throw (IdentifierError "used by someone else")
     // A session that isn't kept ends with its connection.
     resumed := session != null and not request.clean-session and session.expiry-us > 0
     if session:
@@ -205,7 +210,7 @@ monitor BrokerState_:
     created := not session
     if not session:
       if sessions_.size >= limits_.sessions: throw (CapacityError "sessions")
-      session = BrokerSession_ id
+      session = BrokerSession_ id --owner=owner
       sessions_[id] = session
     defer: | is-exception _ |
       if is-exception:
