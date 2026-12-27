@@ -30,8 +30,13 @@ logic or `mqtt.topics.matches`; overlapping subscriptions can produce duplicates
 with some external brokers, so application logic should tolerate QoS 1 duplicates.
 Incoming QoS 1 messages are acknowledged after the client accepts the complete
 message into its bounded inbox, before the application processes it. This is not
-an application-processing acknowledgement. If the inbox is full, the client
-fails visibly rather than dropping an already acknowledged message.
+an application-processing acknowledgement. If the inbox is full, the client stops
+reading from the connection, and doesn't acknowledge further messages, until the
+application receives one. Don't wait for the receipt of a QoS 1 publish or of a
+subscription in the task that receives, since the acknowledgement can be behind
+messages that only this task can take.
+
+A packet can have at most 8 KB by default. Use `--max-packet-size` for larger ones.
 
 A terminal error is persistent. Multiple callers can observe the same error object;
 no caller consumes it. Cleanup and waiter completion never depend on a user error

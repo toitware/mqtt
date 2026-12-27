@@ -34,7 +34,6 @@ class Client:
   subscriptions_/Map := {:}
   pending_/Map := {:}
   next-id_/int := 1
-  generation_/int := 0
   started_/bool := false
   owner_/Task? := null
   reader_/Task? := null
@@ -43,12 +42,34 @@ class Client:
   /** The operation that was taken from the queue, but isn't in $pending_ yet. */
   unsent_/Operation_? := null
 
+  /**
+  Constructs a client. Nothing happens before the call to $start.
+
+  The defaults of the memory limits are meant for an ESP32, which has about 100 KB of free
+    memory, and needs up to 40 KB of that for TLS. A client with full queues then uses about
+    25 KB, or up to 50 KB if the messages are almost as large as the largest packet.
+    Increase the limits for larger messages, or if there is more memory.
+
+  The $max-packet-size is the limit for a whole packet, in both directions. Receiving a
+    larger packet ends the client with a $CapacityError.
+
+  The $max-pending-bytes limit all operations that aren't completed yet. When they are
+    exhausted, then $publish, $subscribe, and $unsubscribe wait. The number of operations
+    is limited by $SessionOptions.max-pending.
+
+  The inbox holds at most $max-incoming messages with together $max-incoming-bytes bytes
+    (topics and payloads). When it is full, then the client stops reading; see $receive.
+    One more message, which has been read already, is waiting for room.
+
+  By default, the byte limits are 8 KB, but always large enough for the largest packet. If
+    $max-incoming-bytes is smaller than a message, then this message ends the client, too.
+  */
   constructor --connector/Connector --options/SessionOptions
       --retry/RetryPolicy=RetryPolicy
-      --max-packet-size/int=16_384
-      --max-pending-bytes/int=65_536
+      --max-packet-size/int=8_192
+      --max-pending-bytes/int=(max 8_192 max-packet-size)
       --max-incoming/int=16
-      --max-incoming-bytes/int=65_536
+      --max-incoming-bytes/int=(max 8_192 max-packet-size)
       --max-subscriptions/int=64
       --io-timeout/Duration=(Duration --s=10):
     if options.max-pending > 65_000 or max-subscriptions < 1 or max-subscriptions > 256 or io-timeout.in-us <= 0:
@@ -160,8 +181,33 @@ class Client:
   Receives a complete message. Drains accepted messages before reporting closure.
 
   Returns null after normal closure; throws the stored cause after failure.
-    The caller owns delivery and may invoke handlers or publish without blocking
-    the protocol reader. Failure to drain the bounded inbox fails the lifetime.
+
+  No message is dropped if the application is slower than the broker. When the inbox is
+    full (see the constructor), then the client stops reading from the connection until
+    this method takes a message. The broker has to keep the other messages. It only gets
+    the acknowledgment for a QoS 1 message when the message is in the inbox.
+
+  While the client isn't reading, it doesn't see acknowledgments that the broker sent after
+    the unread messages. It is fine to call $publish, $subscribe, or $unsubscribe between
+    two calls to this method, but the task that receives must not wait for a receipt, unless
+    it is the one of a QoS 0 publish. With a full inbox, the acknowledgment might be behind
+    a message that only this task can take. For the same reason these methods can block when
+    too many operations are pending. Wait in a different task, or keep the receipt and check
+    it later.
+  Similarly, a broker may send the retained messages of a new subscription before it
+    acknowledges the subscription. If they might not fit into the inbox, then receive them
+    while another task waits for the receipt.
+
+  If the application doesn't take any message from a full inbox for a whole keep-alive
+    interval, then the client closes the connection, reports CONSUMER_STALLED as
+    $last-connection-error, and connects again. If the application also takes no message
+    during the next connection that gets stuck, then the client fails with a $CapacityError.
+    All receipts, and all blocked calls, throw this error. Without keep-alive
+    ($SessionOptions.keep-alive is zero) the client waits forever.
+  Messages that the broker doesn't store for this client, like those with QoS 0, are lost
+    when the connection is closed.
+
+  Several tasks can receive at the same time. Each message goes to one of them.
   */
   receive -> Message?:
     check-started_
@@ -229,7 +275,6 @@ class Client:
       if failure: throw (ConnectionError "CONNECT_FAILED" failure)
       connection_ = PacketConnection_ link wire_ --write-timeout=timeout_
       link = null  // Now owned by the connection.
-      generation_++
       response/Packet? := null
       failure = catch:
         with-timeout timeout_:
@@ -249,25 +294,31 @@ class Client:
       if state_.stopping: return
       connected-since_ = Time.monotonic-us
       keepalive := KeepAlive_ options_.keep-alive connected-since_
-      start-reader_ connection_ generation_
+      start-reader_ connection_ state_.connect
       restore-session_ ack.session-present keepalive
-      state_.set-online true
+      state_.set-online
       while not state_.stopping:
+        keepalive.read state_.last-progress
+        if state_.paused and keepalive.is-stalled Time.monotonic-us:
+          stalled := CapacityError "incoming messages"
+          // If this already happened, and the application still hasn't taken a message, then
+          // it probably waits for an operation whose acknowledgment is behind the unread
+          // messages. Another connection would not help. This error ends the lifetime.
+          if state_.record-stall: throw stalled
+          throw (ConnectionError "CONSUMER_STALLED" stalled)
         if keepalive.ping-expired Time.monotonic-us:
           throw (ConnectionError "PING_TIMEOUT" null)
         if keepalive.ping-due Time.monotonic-us:
           connection_.write PingReqPacket
           keepalive.wrote Time.monotonic-us --ping
-        event := unsent_ or (state_.next --deadline=keepalive.next-deadline)
+        event := unsent_ or (state_.next --deadline=(keepalive.next-deadline --paused=state_.paused))
         if event is Operation_:
           unsent_ = event
           send-operation_ event keepalive
         else if event is PacketEvent_:
           received := event as PacketEvent_
-          if received.generation != generation_: continue
           if received.failure: throw received.failure
           if not received.packet: throw (ConnectionError "CONNECTION_CLOSED" null)
-          keepalive.read Time.monotonic-us
           handle-packet_ received.packet keepalive
       connection_.write DisconnectPacket
     finally:
@@ -287,7 +338,7 @@ class Client:
         if failure or not packet: break
 
   release-connection_:
-    state_.set-online false
+    state_.disconnect
     if reader_:
       reader_.cancel
       reader_ = null
@@ -361,8 +412,8 @@ class Client:
       keepalive.received-pong
       return
     if packet is PublishPacket:
+      // The message is already in the inbox. Only now may the broker forget it.
       publish := packet as PublishPacket
-      state_.deliver publish
       if publish.qos == 1:
         connection_.write (PubAckPacket --packet-id=publish.packet-id)
         keepalive.wrote Time.monotonic-us

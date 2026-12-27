@@ -59,6 +59,24 @@ main:
   expect (silent.ping-due 1_900_000)
 
   expect-null (KeepAlive_ Duration.ZERO 0).next-deadline
+  expect-null ((KeepAlive_ Duration.ZERO 0).next-deadline --paused)
+  expect-not ((KeepAlive_ Duration.ZERO 0).is-stalled 9_000_000)
+
+  // The answer to a ping can be behind other packets, which also show that the broker is there.
+  busy := KeepAlive_ (Duration --s=1) 0
+  busy.wrote 1_000_000 --ping
+  busy.read 1_800_000
+  expect-not (busy.ping-expired 2_000_000)
+  expect-equals 2_800_000 busy.next-deadline
+  expect (busy.ping-expired 2_800_000)
+
+  // A paused reader is stalled an interval after the last packet, whatever is written.
+  paused := KeepAlive_ (Duration --s=1) 0
+  paused.read 500_000
+  paused.wrote 1_400_000
+  expect-equals 1_500_000 (paused.next-deadline --paused)
+  expect-not (paused.is-stalled 1_499_999)
+  expect (paused.is-stalled 1_500_000)
 
   retry := RetryPolicy --attempts=3
   expect-equals (Duration --s=1) (retry.delay failure 0)
