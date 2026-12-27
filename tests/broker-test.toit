@@ -4,9 +4,13 @@
 
 import expect show *
 import mqtt.broker show *
+import mqtt.broker-state show BrokerState_
+import mqtt.errors show CapacityError
+import mqtt.link show PacketConnection_
 import mqtt.packets show *
 import mqtt.last-will show *
 import mqtt.topic-qos show *
+import mqtt.wire show Wire
 import .support.peer
 
 connect listener/MemoryListener id/string --clean/bool=false --will/LastWill?=null -> Peer:
@@ -117,6 +121,30 @@ session-capacity-and-expiry:
   broker.close
   broker.wait-closed
 
+// A rejected reconnect must not make the session look like it expired long ago.
+rejected-reconnect-keeps-session:
+  state := BrokerState_ (BrokerLimits --payload-bytes=1 --session-expiry=(Duration --s=10))
+      MemoryPayloadStore
+  connection := PacketConnection_ (MemoryLink Pipe Pipe) Wire --write-timeout=(Duration --s=1)
+  request := : | will/LastWill? |
+    ConnectPacket "sensor" --clean-session=false --username=null --password=null
+        --keep-alive=Duration.ZERO
+        --last-will=will
+  second := 1_000_000
+  state.attach (request.call null) connection 0
+  // The old connection is still open when the client connects again, but its will is too big.
+  too-big := LastWill "status" #[1, 2] --qos=1
+  failure := catch: state.attach (request.call too-big) connection 100 * second
+  expect failure is CapacityError
+  state.expire 109 * second
+  expect-equals 1 state.stats["sessions"]
+  attached := state.attach (request.call null) connection 109 * second
+  expect attached[2]  // The session is present.
+  // An unused session still expires.
+  catch: state.attach (request.call too-big) connection 200 * second
+  state.expire 210 * second
+  expect-equals 0 state.stats["sessions"]
+
 last-will-is-owned-and-released:
   listener := MemoryListener
   broker := Broker listener --limits=(BrokerLimits --payload-bytes=1)
@@ -179,6 +207,7 @@ main:
     retained-filter-and-reference-counts
     malformed-client-does-not-stop-broker
     session-capacity-and-expiry
+    rejected-reconnect-keeps-session
     last-will-is-owned-and-released
     connection-and-subscription-limits
     replacement-connection-replays-unacknowledged-data

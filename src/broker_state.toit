@@ -101,6 +101,9 @@ monitor BrokerState_:
     if session:
       session.generation++
       session.connection = null
+      // If this attempt fails, then the session stays disconnected. The old connection
+      // doesn't set the time anymore, since the generation has changed.
+      session.disconnected-at = now
       session.deliveries.copy.do: | delivery/Delivery_ |
         if delivery.qos == 0: remove-delivery_ session delivery
       finish-will_ session --publish=true
