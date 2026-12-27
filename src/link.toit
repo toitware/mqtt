@@ -41,11 +41,20 @@ class TcpConnector implements Connector:
   server-name_/string?
   certificate_/tls.Certificate?
 
-  constructor --host/string --port/int=1883 --net-open/Lambda=(:: net.open)
+  /**
+  Connects to the $host. If $secure is true, then uses TLS.
+
+  The $port is by default 1883, or 8883 for TLS.
+  The broker must have a certificate for the $server-name, which is by default the $host. It must be
+    signed by one of the $root-certificates, or by one of the roots that the program has installed.
+  The $certificate is for brokers that authenticate their clients with TLS.
+  The $net-open lambda opens the network for each connection. The connector closes it afterwards.
+  */
+  constructor --host/string --port/int?=null --net-open/Lambda=(:: net.open)
       --secure/bool=false --root-certificates/List=[] --server-name/string?=null
       --certificate/tls.Certificate?=null:
     host_ = host
-    port_ = port
+    port_ = port or (secure ? 8883 : 1883)
     net-open_ = net-open
     use-tls_ = secure
     roots_ = root-certificates

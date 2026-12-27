@@ -10,7 +10,7 @@ see [migration](docs/migration.md).
 import mqtt
 
 main:
-  client := mqtt.Client --connector=(mqtt.TcpConnector --host="localhost")
+  client := mqtt.Client --host="localhost"
       --options=(mqtt.SessionOptions --client-id="sensor" --clean-session)
   client.start
   defer: client.close
@@ -67,8 +67,9 @@ requires abandoning the client. `close` is a bounded graceful shutdown;
 `close --force` aborts the attempt. Both wake blocked admission calls. Neither
 promises to flush all unacknowledged messages before closing.
 
-For TLS use `TcpConnector --secure --port=8883`, supplying root certificates and,
-when needed, a server name or client certificate. A custom `Connector` returns a
+For TLS use `Client.tls --host`, supplying root certificates and,
+when needed, a server name or client certificate. To change the limits of the client, use the
+constructor with a `--connector`, for example a `TcpConnector --host --secure`. A custom `Connector` returns a
 fresh `Link` on every attempt. Links never reopen and must unblock I/O on close.
 
 ## MQTT 5
@@ -79,7 +80,7 @@ The `mqtt.v5` library has the same classes for MQTT 5. To switch, change the imp
 import mqtt.v5 as mqtt
 
 main:
-  client := mqtt.Client --connector=(mqtt.TcpConnector --host="localhost")
+  client := mqtt.Client --host="localhost"
       --options=(mqtt.SessionOptions --client-id="sensor" --clean-session
           --session-expiry=(Duration --m=10))
   client.start

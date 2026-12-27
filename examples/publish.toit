@@ -5,7 +5,7 @@
 import mqtt
 
 main:
-  client := mqtt.Client --connector=(mqtt.TcpConnector --host="localhost")
+  client := mqtt.Client --host="localhost"
       --options=(mqtt.SessionOptions --client-id="sensor" --clean-session)
   client.start
   defer: client.close

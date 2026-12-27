@@ -16,6 +16,7 @@ Programs that don't import this library don't contain any code for MQTT 5.
 */
 
 import io
+import tls
 import .authentication
 import .client as v3
 import .client-state as v3
@@ -184,6 +185,31 @@ class Client extends v3.Client:
         --max-subscriptions=max-subscriptions
         --io-timeout=io-timeout
         --wire_=(WireV5 --max-packet-size=max-packet-size)
+
+  /**
+  Constructs a client that connects to the $host with TCP.
+
+  Use $(constructor --connector --options) to change the limits, or how the client connects.
+  */
+  constructor --host/string --port/int?=null --options/SessionOptions:
+    return Client --connector=(TcpConnector --host=host --port=port) --options=options
+
+  /**
+  Constructs a client that connects to the $host with TLS. See $TcpConnector for the parameters.
+
+  Use $(constructor --connector --options) to change the limits.
+  */
+  constructor.tls --host/string --port/int?=null --options/SessionOptions
+      --root-certificates/List=[]
+      --server-name/string?=null
+      --certificate/tls.Certificate?=null:
+    return Client --options=options
+        --connector=TcpConnector --secure
+            --host=host
+            --port=port
+            --root-certificates=root-certificates
+            --server-name=server-name
+            --certificate=certificate
 
   /** The identifier of the client. If it was empty, then the one that the broker chose. */
   client-id -> string: return client-id_

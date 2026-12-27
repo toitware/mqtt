@@ -5,10 +5,10 @@ v2.0.1-pre.123, the first version with `defer`.
 
 | Previous API | New API |
 | --- | --- |
-| `SimpleClient`, routing `Client`, `FullClient` | `Client --connector --options` |
+| `SimpleClient`, routing `Client`, `FullClient` | `Client --host --options`, or `Client --connector --options` |
 | Already-open/reconnecting `Transport` | `Connector.open` creates a fresh owned `Link` |
-| `TcpTransport --host` | `TcpConnector --host` |
-| `TcpTransport.tls` | `TcpConnector --secure --port=8883` |
+| `TcpTransport --host` | `Client --host`, or `TcpConnector --host` |
+| `TcpTransport.tls` | `Client.tls`, or `TcpConnector --secure` |
 | `start --client-id` or `connect` plus `handle` | Construct `SessionOptions`, then `start` |
 | `publish` success had different meanings | Receipt: QoS 1 and 2 acknowledged by the broker; QoS 0 completed write |
 | `subscribe topic callback` | `(subscribe filter).wait`, then `receive` in application code |
