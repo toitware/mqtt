@@ -8,9 +8,12 @@ import .errors
 Stores payloads independently of routing metadata.
 
 The broker serializes access and owns every key. Put must publish a complete
-  payload or throw; get must return owned bytes. A backend must not call back into
+  payload or throw. The broker doesn't change the bytes that it gets. A backend must not call back into
   the broker. Keys are scoped to one broker lifetime. Limits are enforced by the
   broker before put, regardless of whether the backend uses RAM or external storage.
+
+Any exception stops the broker, except for those of failed allocations. If put or get don't
+  have enough memory, then only the current operation fails. The broker calls remove again.
 */
 interface PayloadStore:
   put key/int bytes/ByteArray -> none
@@ -23,7 +26,7 @@ class MemoryPayloadStore implements PayloadStore:
   put key/int bytes/ByteArray -> none:
     data_[key] = ByteArray.from bytes
   get key/int -> ByteArray:
-    return ByteArray.from data_[key]
+    return data_[key]
   remove key/int -> none:
     data_.remove key
 
@@ -46,19 +49,35 @@ class PayloadPool_:
   add payload/ByteArray references/int -> int:
     check payload.size
     key := next_++
-    failure := catch: store_.put key payload
-    if failure: throw (StorageError failure)
+    // First, so that the store doesn't have a payload without an entry.
     entries_[key] = [payload.size, references]
+    failure := use-store_: store_.put key payload
+    if failure:
+      entries_.remove key
+      throw (is-memory-error_ failure ? failure : StorageError failure)
     bytes += payload.size
     return key
+
+  /**
+  Calls the $block, which uses the store. Returns its exception, or null.
+
+  A store can take some time, for example to write a file. Deadlines and cancellations of the
+    application must not interrupt it, because then nobody would know what the store contains.
+  */
+  static use-store_ [block] -> any:
+    return catch: critical-do --no-respect-deadline: block.call
+
+  /** Removes the payload from the store. Returns the exception, or null. */
+  remove_ key/int -> any:
+    return retry-out-of-memory_: critical-do --no-respect-deadline: store_.remove key
 
   retain key/int:
     entries_[key][1]++
 
   get key/int -> ByteArray:
     result/ByteArray? := null
-    failure := catch: result = store_.get key
-    if failure: throw (StorageError failure)
+    failure := use-store_: result = store_.get key
+    if failure: throw (is-memory-error_ failure ? failure : StorageError failure)
     if result.size != entries_[key][0]: throw (StorageError "payload length changed")
     return result
 
@@ -67,7 +86,7 @@ class PayloadPool_:
     if entry[1] > 1:
       entry[1]--
       return
-    failure := catch: store_.remove key
+    failure := remove_ key
     if failure: throw (StorageError failure)
     bytes -= entry[0]
     entries_.remove key
@@ -75,7 +94,7 @@ class PayloadPool_:
   close:
     failure/any := null
     entries_.keys.do: | key |
-      error := catch: store_.remove key
+      error := remove_ key
       if error and not failure: failure = error
     entries_.clear
     bytes = 0

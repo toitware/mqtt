@@ -8,6 +8,7 @@ import .completion
 import .errors
 import .link
 import .packets
+import .properties
 import .retry
 import .session-options
 import .topic-qos
@@ -31,24 +32,68 @@ class Client:
   state_/ClientState_
   timeout_/Duration
   max-subscriptions_/int
+  /** The $SubscribePacket for each filter that the application wants to be subscribed to. */
   subscriptions_/Map := {:}
+  /** The $Operation_ for each packet identifier that is in use. */
   pending_/Map := {:}
-  next-id_/int := 1
-  generation_/int := 0
+  /** Operations of earlier connections that must be sent before any other. */
+  resend_/Deque := Deque
+  /** The number of publishes of this connection that the broker hasn't completely acknowledged. */
+  in-flight_/int := 0
+  /**
+  The next packet identifier.
+
+  Starts at a random one. The broker might still have the session of an earlier client with the
+    same ID, for example from before a restart. If that client was interrupted while it sent a
+    message with QoS 2, then the broker would ignore a new message with the same identifier.
+  */
+  next-id_/int := 1 + (random 0xffff)
   started_/bool := false
   owner_/Task? := null
   reader_/Task? := null
   connection_/PacketConnection_? := null
   connected-since_/int? := null
+  /**
+  The operation that was taken from the queue, but isn't in $pending_ yet.
 
+  It has to wait here if the broker doesn't accept any more unacknowledged messages. It is
+    also not lost if there isn't enough memory to send it.
+  */
+  unsent_/Operation_? := null
+
+  /**
+  Constructs a client. Nothing happens before the call to $start.
+
+  The defaults of the memory limits are meant for an ESP32, which has about 100 KB of free
+    memory, and needs up to 40 KB of that for TLS. A client with full queues then uses about
+    25 KB, or up to 50 KB if the messages are almost as large as the largest packet.
+    Increase the limits for larger messages, or if there is more memory.
+
+  The $max-packet-size is the limit for a whole packet, in both directions. Receiving a
+    larger packet ends the client with a $CapacityError.
+
+  The $max-pending-bytes limit all operations that aren't completed yet. When they are
+    exhausted, then $publish, $subscribe, and $unsubscribe wait. The number of operations
+    is limited by $SessionOptions.max-pending.
+
+  The inbox holds at most $max-incoming messages with together $max-incoming-bytes bytes
+    (topics and payloads). When it is full, then the client stops reading; see $receive.
+    One more message, which has been read already, is waiting for room.
+
+  By default, the byte limits are 8 KB, but always large enough for the largest packet. If
+    $max-incoming-bytes is smaller than a message, then this message ends the client, too.
+
+  The $wire_ is for the clients of other protocol versions.
+  */
   constructor --connector/Connector --options/SessionOptions
       --retry/RetryPolicy=RetryPolicy
-      --max-packet-size/int=16_384
-      --max-pending-bytes/int=65_536
+      --max-packet-size/int=8_192
+      --max-pending-bytes/int=(max 8_192 max-packet-size)
       --max-incoming/int=16
-      --max-incoming-bytes/int=65_536
+      --max-incoming-bytes/int=(max 8_192 max-packet-size)
       --max-subscriptions/int=64
-      --io-timeout/Duration=(Duration --s=10):
+      --io-timeout/Duration=(Duration --s=10)
+      --wire_/Wire?=null:
     if options.max-pending > 65_000 or max-subscriptions < 1 or max-subscriptions > 256 or io-timeout.in-us <= 0:
       throw "INVALID_ARGUMENT"
     if options.keep-alive.in-us < 0 or options.keep-alive.in-s > 0xffff:
@@ -56,20 +101,14 @@ class Client:
     // MQTT encodes keepalive in whole seconds.
     if options.keep-alive.in-us % 1_000_000 != 0: throw "INVALID_ARGUMENT"
     connector_ = connector
-    options_ = SessionOptions --client-id=options.client-id
-        --clean-session=options.clean-session
-        --username=options.username
-        --password=options.password
-        --keep-alive=options.keep-alive
-        --last-will=options.last-will
-        --max-pending=options.max-pending
+    options_ = options
     retry_ = retry
-    wire_ = Wire --max-packet-size=max-packet-size
+    this.wire_ = wire_ or (Wire --max-packet-size=max-packet-size)
     state_ = ClientState_ options.max-pending max-pending-bytes max-incoming max-incoming-bytes
     timeout_ = io-timeout
     max-subscriptions_ = max-subscriptions
     // Reject invalid CONNECT options before starting any background work.
-    wire_.encode connect-packet_
+    this.wire_.encode connect-packet_
 
   /** The current lifecycle state: created, connecting, online, reconnecting, closing, closed, or failed. */
   connection-state -> string:
@@ -82,8 +121,10 @@ class Client:
   /** Starts the lifetime owner. Call exactly once. */
   start -> none:
     if started_: throw "ALREADY_STARTED"
-    started_ = true
+    // In this order, so that the client can still be started or closed if there isn't
+    // enough memory for the task.
     owner_ = task --background:: run_
+    started_ = true
 
   /** Waits for an online connection, or throws if the client stops. */
   wait-connected -> none:
@@ -101,42 +142,56 @@ class Client:
   Normal shutdown sends DISCONNECT if online, within the I/O timeout. Force
     aborts the attempt immediately. Accepted but unacknowledged operations fail
     with CLIENT_CLOSED; already completed receipts remain unchanged.
+
+  Can be called from a canceled task, for example in a finally clause.
   */
   close --force/bool=false -> none:
-    state_.request-close
-    if not started_:
-      started_ = true
-      state_.finish
-    else if owner_ and (force or not connected-since_):
-      owner_.cancel
+    // Monitor calls throw in a canceled task. Without the critical section, the
+    // owner task would keep running, and reconnecting, forever.
+    critical-do --no-respect-deadline:
+      state_.request-close
+      if not started_:
+        started_ = true
+        state_.finish
+      else if owner_ and (force or not connected-since_):
+        owner_.cancel
 
   /**
   Accepts a publish, blocking only for bounded admission capacity.
 
-  The payload is copied on admission. For QoS 1 the returned receipt completes
-    on PUBACK; for QoS 0 it completes after the write. Reconnection may duplicate
-    QoS 1 delivery. Timing out on the receipt does not cancel that delivery.
+  The payload is copied on admission. For QoS 1 and 2 the returned receipt completes when
+    the broker has acknowledged the message; for QoS 0 it completes after the write.
+    Reconnection may duplicate QoS 1 delivery, but not QoS 2 as long as the broker keeps the
+    session. Timing out on the receipt does not cancel that delivery.
   */
   publish topic/string payload/io.Data --qos/int=1 --retain/bool=false -> Receipt:
+    return submit-publish_ topic payload --qos=qos --retain=retain
+
+  submit-publish_ topic/string payload/io.Data --qos/int --retain/bool
+      --properties/Properties?=null -> Receipt:
     check-started_
     validate-topic topic
-    if qos != 0 and qos != 1: throw "INVALID_ARGUMENT"
-    size := topic.size + payload.byte-size + 9
+    if not 0 <= qos <= 2: throw "INVALID_ARGUMENT"
+    size := topic.size + payload.byte-size + 9 + (properties ? properties.byte-size : 0)
     check-size_ size
     return state_.submit size:
       bytes := ByteArray.from payload
-      packet := PublishPacket topic bytes --qos=qos --retain=retain --packet-id=(qos == 1 ? 1 : null)
+      packet := PublishPacket topic bytes --qos=qos --retain=retain --packet-id=null
+          --properties=properties
       Operation_ packet size
 
   /** Subscribes to a filter; the receipt returns its granted QoS or throws. */
   subscribe filter/string --max-qos/int=1 -> Receipt:
+    return submit-subscribe_ (TopicQos filter --max-qos=max-qos)
+
+  submit-subscribe_ entry/TopicQos --properties/Properties?=null -> Receipt:
     check-started_
-    validate-filter filter
-    if max-qos != 0 and max-qos != 1: throw "INVALID_ARGUMENT"
-    size := filter.size + 10
+    validate-filter entry.topic
+    if not 0 <= entry.max-qos <= 2: throw "INVALID_ARGUMENT"
+    size := entry.topic.size + 10 + (properties ? properties.byte-size : 0)
     check-size_ size
     return state_.submit size:
-      Operation_ (SubscribePacket [TopicQos filter --max-qos=max-qos] --packet-id=1) size
+      Operation_ (SubscribePacket [entry] --packet-id=1 --properties=properties) size
 
   /** Unsubscribes from a filter; the receipt completes on UNSUBACK. */
   unsubscribe filter/string -> Receipt:
@@ -151,10 +206,39 @@ class Client:
   Receives a complete message. Drains accepted messages before reporting closure.
 
   Returns null after normal closure; throws the stored cause after failure.
-    The caller owns delivery and may invoke handlers or publish without blocking
-    the protocol reader. Failure to drain the bounded inbox fails the lifetime.
+
+  No message is dropped if the application is slower than the broker. When the inbox is
+    full (see the constructor), then the client stops reading from the connection until
+    this method takes a message. The broker has to keep the other messages. It only gets
+    the acknowledgment for a message with QoS 1 or 2 when the message is in the inbox.
+
+  While the client isn't reading, it doesn't see acknowledgments that the broker sent after
+    the unread messages. It is fine to call $publish, $subscribe, or $unsubscribe between
+    two calls to this method, but the task that receives must not wait for a receipt, unless
+    it is the one of a QoS 0 publish. With a full inbox, the acknowledgment might be behind
+    a message that only this task can take. For the same reason these methods can block when
+    too many operations are pending. Wait in a different task, or keep the receipt and check
+    it later.
+  Similarly, a broker may send the retained messages of a new subscription before it
+    acknowledges the subscription. If they might not fit into the inbox, then receive them
+    while another task waits for the receipt.
+
+  If the application doesn't take any message from a full inbox for a whole keep-alive
+    interval, then the client closes the connection, reports CONSUMER_STALLED as
+    $last-connection-error, and connects again. If the application also takes no message
+    during the next connection that gets stuck, then the client fails with a $CapacityError.
+    All receipts, and all blocked calls, throw this error. Without keep-alive
+    ($SessionOptions.keep-alive is zero) the client waits forever.
+  Messages that the broker doesn't store for this client, like those with QoS 0, are lost
+    when the connection is closed.
+
+  Several tasks can receive at the same time. Each message goes to one of them.
   */
   receive -> Message?:
+    packet := receive-packet_
+    return packet and Message packet
+
+  receive-packet_ -> PublishPacket?:
     check-started_
     return state_.receive
 
@@ -164,6 +248,9 @@ class Client:
   check-size_ size/int:
     if size > wire_.max-packet-size: throw (CapacityError "packet bytes")
 
+  // The following methods are the differences between the versions of the protocol. The
+  // client in 'v5.toit' overrides them.
+
   connect-packet_ -> ConnectPacket:
     return ConnectPacket options_.client-id --clean-session=options_.clean-session
         --username=options_.username
@@ -171,78 +258,164 @@ class Client:
         --keep-alive=options_.keep-alive
         --last-will=options_.last-will
 
+  /**
+  Handles the answer to CONNECT. Throws if the broker refused the connection.
+
+  Returns the keep-alive interval of this connection.
+  */
+  accept-connack_ ack/ConnAckPacket -> Duration:
+    code := ack.return-code
+    if code == ConnAckPacket.SERVER-UNAVAILABLE: throw (ConnectionError "SERVER_UNAVAILABLE" code)
+    if code != 0: throw (MqttError "CONNECTION_REFUSED" --cause=code)
+    return options_.keep-alive
+
+  /** Returns the answer to a $packet that the broker sent instead of CONNACK. */
+  answer-handshake_ packet/Packet -> Packet:
+    throw (ProtocolError "expected CONNACK")
+
+  /** Returns how many publishes the broker accepts before it has acknowledged the first one. */
+  receive-maximum_ -> int: return 0xffff
+
+  /** Throws an $MqttError if the broker told us that it doesn't support the given $packet. */
+  check-supported_ packet/Packet -> none:
+
+  /** Creates the error for the receipt of an operation that the broker rejected. */
+  rejection_ kind/string --code/int --acknowledgment/Packet --topic/string -> MqttError:
+    return MqttError kind --cause=topic
+
+  /** Handles a DISCONNECT packet of the broker. */
+  handle-disconnect_ packet/DisconnectPacket -> none:
+    throw (ProtocolError "unexpected packet")
+
+  /** Tells the broker why we close the connection. The $failure is the reason. */
+  report-failure_ connection/PacketConnection_ failure/any -> none:
+
   run_:
     terminal/any := null
+    // Also runs when close cancels a connecting or sleeping owner.
+    // Without 'finish', other tasks would wait for this client forever.
+    defer: critical-do --no-respect-deadline:
+      retry-out-of-memory_: release-connection_
+      retry-out-of-memory_: state_.finish --failure=terminal
+      pending_.clear
+      subscriptions_.clear
+      resend_.clear
+      unsent_ = null
+      owner_ = null
+    // Nobody catches an exception of this task. It would end the program.
+    failure := catch: terminal = run-attempts_
+    if failure: terminal = failure
+
+  /** Connects until the client is closed. Returns the failure if it can't connect anymore. */
+  run-attempts_ -> any:
     attempt := 0
-    try:
-      while not state_.stopping:
+    while not state_.stopping:
+      failure := catch:
         state_.begin-attempt
-        failure := catch: connect-and-run_
-        if state_.stopping: break
+        connect-and-run_
+      if state_.stopping: break
+      if connected-since_ and Time.monotonic-us - connected-since_ >= retry_.stable-after.in-us:
+        attempt = 0
+      connected-since_ = null
+      delay/Duration? := null
+      bookkeeping-failure := retry-out-of-memory_:
+        // Closing the connection releases memory, and accepted operations stay pending.
+        if is-memory-error_ failure: failure = ConnectionError "OUT_OF_MEMORY" failure
         if not failure: failure = ConnectionError "CONNECTION_CLOSED" null
-        if connected-since_ and Time.monotonic-us - connected-since_ >= retry_.stable-after.in-us:
-          attempt = 0
-        connected-since_ = null
         state_.record-failure failure
-        delay := retry_.delay failure attempt++
-        if delay == null:
-          terminal = failure
-          break
-        sleep delay
-    finally:
-      // Also runs when close cancels a connecting or sleeping owner.
-      critical-do:
-        release-connection_
-        state_.finish --failure=terminal
-        pending_.clear
-        subscriptions_.clear
-        owner_ = null
+        delay = retry_.delay failure attempt
+      if bookkeeping-failure: return bookkeeping-failure
+      attempt++
+      if not delay: return failure
+      retry-out-of-memory_: sleep delay
+    return null
 
   connect-and-run_:
-    try:
-      link/Link? := null
-      failure := catch:
-        with-timeout timeout_: link = connector_.open
-      if failure: throw (ConnectionError "CONNECT_FAILED" failure)
-      connection_ = PacketConnection_ link wire_ --write-timeout=timeout_
-      generation_++
-      response/Packet? := null
-      failure = catch:
-        with-timeout timeout_:
-          connection_.write connect-packet_
-          response = connection_.read
-      if failure:
-        if failure is MqttError: throw failure
-        throw (ConnectionError "HANDSHAKE_FAILED" failure)
-      if response is not ConnAckPacket: throw (ProtocolError "expected CONNACK")
-      ack := response as ConnAckPacket
-      if ack.return-code == 3: throw (ConnectionError "SERVER_UNAVAILABLE" ack.return-code)
-      if ack.return-code != 0: throw (MqttError "CONNECTION_REFUSED" --cause=ack.return-code)
-      if options_.clean-session and ack.session-present: throw (ProtocolError "unexpected session")
-      if state_.stopping: return
-      connected-since_ = Time.monotonic-us
-      keepalive := KeepAlive_ options_.keep-alive connected-since_
-      start-reader_ connection_ generation_
-      restore-session_ ack.session-present keepalive
-      state_.set-online true
-      while not state_.stopping:
-        if keepalive.ping-expired Time.monotonic-us:
-          throw (ConnectionError "PING_TIMEOUT" null)
-        if keepalive.ping-due Time.monotonic-us:
-          connection_.write PingReqPacket
-          keepalive.wrote Time.monotonic-us --ping
-        event := state_.next --deadline=keepalive.next-deadline
-        if event is Operation_:
-          send-operation_ event keepalive
-        else if event is PacketEvent_:
-          received := event as PacketEvent_
-          if received.generation != generation_: continue
-          if received.failure: throw received.failure
-          if not received.packet: throw (ConnectionError "CONNECTION_CLOSED" null)
-          handle-packet_ received.packet keepalive
-      connection_.write DisconnectPacket
-    finally:
-      critical-do: release-connection_
+    defer: critical-do --no-respect-deadline:
+      retry-out-of-memory_: release-connection_
+    connection := open-connection_
+    defer: | is-exception exception |
+      if is-exception: report-failure_ connection exception.value
+
+    request := connect-packet_
+    ack := handshake_ connection request
+    keep-alive := accept-connack_ ack
+    if request.clean-session and ack.session-present: throw (ProtocolError "unexpected session")
+    if state_.stopping: return
+
+    connected-since_ = Time.monotonic-us
+    prepare-session_ --had-session=ack.session-present
+    start-reader_ connection state_.connect
+    state_.set-online
+    exchange-packets_ connection (KeepAlive_ keep-alive connected-since_)
+    connection.write DisconnectPacket
+
+  open-connection_ -> PacketConnection_:
+    link/Link? := null
+    // Closes the link if there isn't enough memory for the connection.
+    defer: critical-do --no-respect-deadline:
+      if link: retry-out-of-memory_: link.close
+    failure := catch:
+      with-timeout timeout_: link = connector_.open
+    if failure: throw (ConnectionError "CONNECT_FAILED" failure)
+    connection := PacketConnection_ link wire_ --write-timeout=timeout_
+    connection_ = connection
+    link = null  // Now owned by the connection.
+    return connection
+
+  handshake_ connection/PacketConnection_ request/ConnectPacket -> ConnAckPacket:
+    response/Packet? := null
+    failure := catch --unwind=(: it is MqttError):
+      with-timeout timeout_:
+        connection.write request
+        response = connection.read
+        while response and response is not ConnAckPacket:
+          connection.write (answer-handshake_ response)
+          response = connection.read
+    if failure: throw (ConnectionError "HANDSHAKE_FAILED" failure)
+    // The broker may close the connection without an answer, for example while it
+    // restarts. That's not a protocol error, and is worth another attempt.
+    if not response: throw (ConnectionError "CONNECTION_CLOSED" null)
+    return response as ConnAckPacket
+
+  /** The main loop of the owner while there is a connection. Returns when the client is closed. */
+  exchange-packets_ connection/PacketConnection_ keepalive/KeepAlive_ -> none:
+    while not state_.stopping:
+      keepalive.read state_.last-progress
+      if state_.paused and keepalive.is-stalled Time.monotonic-us:
+        stalled := CapacityError "incoming messages"
+        // If this already happened, and the application still hasn't taken a message, then
+        // it probably waits for an operation whose acknowledgment is behind the unread
+        // messages. Another connection would not help. This error ends the lifetime.
+        if state_.record-stall: throw stalled
+        throw (ConnectionError "CONSUMER_STALLED" stalled)
+      if keepalive.ping-expired Time.monotonic-us:
+        throw (ConnectionError "PING_TIMEOUT" null)
+      if keepalive.ping-due Time.monotonic-us:
+        connection.write PingReqPacket
+        keepalive.wrote Time.monotonic-us --ping
+
+      resend := next-resend_
+      operation/Operation_? := resend ? resend_[resend] : unsent_
+      if operation and can-send_ operation:
+        send-operation_ operation connection
+        if resend: resend_.remove --at=resend
+        else: unsent_ = null
+        keepalive.wrote Time.monotonic-us
+        continue
+
+      event := state_.next
+          --deadline=(keepalive.next-deadline --paused=state_.paused)
+          --operations=(not unsent_)
+          --publishes=(resend_.is-empty and in-flight_ < receive-maximum_)
+      if event is Operation_:
+        unsent_ = event
+      else if event is PacketEvent_:
+        received := event as PacketEvent_
+        if received.failure: throw received.failure
+        if not received.packet: throw (ConnectionError "CONNECTION_CLOSED" null)
+        if handle-packet_ received.packet connection keepalive:
+          keepalive.wrote Time.monotonic-us
 
   start-reader_ connection/PacketConnection_ generation/int:
     reader_ = task --background::
@@ -250,11 +423,13 @@ class Client:
         packet/Packet? := null
         failure := catch: packet = connection.read
         if Task.current.is-canceled: break
-        state_.received (PacketEvent_ generation packet --failure=failure)
+        // The owner waits for this event.
+        retry-out-of-memory_:
+          state_.received (PacketEvent_ generation packet --failure=failure)
         if failure or not packet: break
 
   release-connection_:
-    state_.set-online false
+    state_.disconnect
     if reader_:
       reader_.cancel
       reader_ = null
@@ -269,88 +444,178 @@ class Client:
       if not pending_.contains id: return id
     throw (CapacityError "packet identifiers")
 
-  send-operation_ operation/Operation_ keepalive/KeepAlive_:
-    packet := operation.packet
-    if packet is PublishPacket:
-      publish := packet as PublishPacket
-      if publish.qos == 0:
-        // QoS 0 has no retry receipt: a failed write is an uncertain delivery.
-        failure := catch: connection_.write packet
-        state_.complete operation --failure=failure
-        if failure: throw failure
-        keepalive.wrote Time.monotonic-us
-        return
-      packet = publish.with --packet-id=allocate-id_
-      pending_[(packet as PublishPacket).packet-id] = operation
-    else if packet is SubscribePacket:
-      subscribe := packet as SubscribePacket
-      filter := subscribe.topics.first.topic
-      if not subscriptions_.contains filter and subscriptions_.size >= max-subscriptions_:
-        state_.complete operation --failure=(CapacityError "subscriptions")
-        return
-      subscriptions_[filter] = subscribe.topics.first.max-qos
-      packet = SubscribePacket subscribe.topics --packet-id=allocate-id_
-      pending_[(packet as SubscribePacket).packet-id] = operation
-    else:
-      unsubscribe := packet as UnsubscribePacket
-      subscriptions_.remove unsubscribe.topics.first
-      packet = UnsubscribePacket unsubscribe.topics --packet-id=allocate-id_
-      pending_[(packet as UnsubscribePacket).packet-id] = operation
-    operation.packet = packet
-    connection_.write packet
-    keepalive.wrote Time.monotonic-us
+  /** Whether the broker accepts the $operation now, or only after more acknowledgments. */
+  can-send_ operation/Operation_ -> bool:
+    return not is-acknowledged-publish_ operation or in-flight_ < receive-maximum_
 
-  restore-session_ had-session/bool keepalive/KeepAlive_:
+  /** The index of the next operation in $resend_ that can be sent now, or null. */
+  next-resend_ -> int?:
+    resend_.size.repeat: if can-send_ resend_[it]: return it
+    return null
+
+  static is-acknowledged-publish_ operation/Operation_ -> bool:
+    return operation.packet is PublishPacket and (operation.packet as PublishPacket).qos > 0
+
+  /**
+  Writes the packet of the $operation.
+
+  The operation fails if it's impossible to send it, now or after reconnecting. That isn't
+    a failure of the connection.
+  */
+  send-operation_ operation/Operation_ connection/PacketConnection_ -> none:
+    packet := operation.packet
+    failure := catch --unwind=(: not is-rejected_ it):
+      check-supported_ packet
+      if packet is PublishPacket and (packet as PublishPacket).qos == 0:
+        // QoS 0 has no retry receipt: a failed write is an uncertain delivery.
+        write-failure := catch: connection.write packet
+        if write-failure is CapacityError: throw write-failure
+        state_.complete operation --failure=write-failure
+        if write-failure:
+          unsent_ = null
+          throw write-failure
+        return
+      if packet is SubscribePacket and not operation.registered: remember-subscription_ (packet as SubscribePacket)
+      if packet is UnsubscribePacket: subscriptions_.remove (packet as UnsubscribePacket).topics.first
+      if not operation.registered: register_ operation
+      connection.write packet
+      if packet is PublishPacket:
+        operation.in-flight = true
+        in-flight_++
+    if failure:
+      state_.complete operation --failure=failure
+      if operation.registered: pending_.remove packet.packet-id
+      if packet is SubscribePacket: forget-subscription_ (packet as SubscribePacket)
+      if operation.internal: throw failure
+
+  static is-rejected_ failure/any -> bool:
+    return failure is MqttError and failure is not ConnectionError and failure is not ProtocolError
+
+  /**
+  Assigns a packet identifier.
+
+  Must happen before the packet is written, so that its acknowledgment finds the operation.
+  */
+  register_ operation/Operation_ -> none:
+    id := allocate-id_
+    // If there isn't enough memory for the entry, then the operation isn't changed. It is
+    // still in $unsent_, and the next connection sends it.
+    pending_[id] = operation
+    operation.packet.packet-id = id
+    operation.registered = true
+    // If the write fails, then the operation is sent again because it's in $pending_.
+    if identical operation unsent_: unsent_ = null
+
+  remember-subscription_ packet/SubscribePacket -> none:
+    filter := packet.topics.first.topic
+    if not subscriptions_.contains filter and subscriptions_.size >= max-subscriptions_:
+      throw (CapacityError "subscriptions")
+    subscriptions_[filter] = packet
+
+  /** Doesn't subscribe again after reconnecting, unless there is a newer request. */
+  forget-subscription_ packet/SubscribePacket -> none:
+    filter := packet.topics.first.topic
+    if identical packet (subscriptions_.get filter): subscriptions_.remove filter
+
+  /** Collects everything that the broker of a new connection doesn't know yet. */
+  prepare-session_ --had-session/bool -> none:
+    in-flight_ = 0
+    resend_.clear
     changing := {}
     pending_.do --values: | operation/Operation_ |
       packet := operation.packet
+      operation.in-flight = false
       if packet is SubscribePacket: changing.add (packet as SubscribePacket).topics.first.topic
       if packet is UnsubscribePacket: changing.add (packet as UnsubscribePacket).topics.first
-      if packet is PublishPacket:
-        packet = (packet as PublishPacket).with --duplicate
-      connection_.write packet
-      keepalive.wrote Time.monotonic-us
+      if packet is PublishPacket: (packet as PublishPacket).duplicate = true
+      resend_.add operation
     if had-session: return
-    subscriptions_.do: | filter/string qos/int |
+    state_.forget-unreleased
+    subscriptions_.do: | filter/string subscription/SubscribePacket |
       if changing.contains filter: continue.do
-      packet := SubscribePacket [TopicQos filter --max-qos=qos] --packet-id=1
-      send-operation_ (Operation_ packet 0 --internal) keepalive
+      packet := SubscribePacket subscription.topics --packet-id=1 --properties=subscription.properties
+      resend_.add (Operation_ packet 0 --internal)
 
-  handle-packet_ packet/Packet keepalive/KeepAlive_:
+  /** Handles a $packet of the broker. Returns whether it wrote an answer. */
+  handle-packet_ packet/Packet connection/PacketConnection_ keepalive/KeepAlive_ -> bool:
     if packet is PingRespPacket:
       keepalive.received-pong
-      return
-    if packet is PublishPacket:
-      publish := packet as PublishPacket
-      state_.deliver publish
-      if publish.qos == 1:
-        connection_.write (PubAckPacket --packet-id=publish.packet-id)
-        keepalive.wrote Time.monotonic-us
-      return
-    if packet is not AckPacket: throw (ProtocolError "unexpected packet")
-    id := (packet as AckPacket).packet-id
-    operation/Operation_? := pending_.get id
-    if not operation: return
+    else if packet is PublishPacket:
+      // The message is already in the inbox.
+      qos := (packet as PublishPacket).qos
+      if qos == 0: return false
+      connection.write
+          qos == 1 ? (PubAckPacket --packet-id=packet.packet-id) : (PubRecPacket --packet-id=packet.packet-id)
+      return true
+    else if packet is PubRelPacket:
+      is-known := state_.release-message packet.packet-id
+      connection.write
+          PubCompPacket --packet-id=packet.packet-id --reason-code=(is-known ? 0 : PublishResponsePacket.UNKNOWN-ID)
+      return true
+    else if packet is AckPacket:
+      operation/Operation_? := pending_.get packet.packet-id
+      if operation: return handle-acknowledgment_ packet operation connection
+      if packet is PubRecPacket:
+        // Without an answer, the broker would wait forever.
+        connection.write (PubRelPacket --packet-id=packet.packet-id --reason-code=PublishResponsePacket.UNKNOWN-ID)
+        return true
+    else if packet is DisconnectPacket:
+      handle-disconnect_ (packet as DisconnectPacket)
+    else:
+      throw (ProtocolError "unexpected packet")
+    return false
+
+  /** Handles the acknowledgment for an $operation. Returns whether it wrote an answer. */
+  handle-acknowledgment_ packet/Packet operation/Operation_ connection/PacketConnection_ -> bool:
     sent := operation.packet
+    result/int? := null
+    failure/MqttError? := null
     if sent is PublishPacket:
-      if packet is not PubAckPacket: throw (ProtocolError "expected PUBACK")
+      publish := sent as PublishPacket
+      if publish.qos == 1 and packet is not PubAckPacket: throw (ProtocolError "expected PUBACK")
+      if publish.qos == 2 and packet is not PubRecPacket: throw (ProtocolError "expected PUBREC")
+      code := (packet as PublishResponsePacket).reason-code
+      if is-failure_ code:
+        failure = rejection_ "PUBLISH_REJECTED" --code=code --acknowledgment=packet --topic=publish.topic
+      else if publish.qos == 2:
+        // The broker owns the message now. From here on, sending it again would duplicate it.
+        operation.packet = PubRelPacket --packet-id=packet.packet-id
+        connection.write operation.packet
+        return true
+    else if sent is PubRelPacket and packet is PubRecPacket:
+      // The broker didn't notice that we already answered.
+      connection.write sent
+      return true
+    else if sent is PubRelPacket:
+      // If the broker doesn't know the identifier, then it has already completed the message.
+      if packet is not PubCompPacket: throw (ProtocolError "expected PUBCOMP")
     else if sent is SubscribePacket:
       if packet is not SubAckPacket: throw (ProtocolError "expected SUBACK")
-      ack := packet as SubAckPacket
-      if ack.qos.size != 1: throw (ProtocolError "SUBACK count")
-      filter := (sent as SubscribePacket).topics.first.topic
-      if ack.qos.first == 0x80:
-        failure := MqttError "SUBSCRIPTION_REJECTED" --cause=filter
-        pending_.remove id
-        subscriptions_.remove filter
-        state_.complete operation --failure=failure
-        if operation.internal: throw failure
-        return
-      if ack.qos.first > (sent as SubscribePacket).topics.first.max-qos:
+      subscription := sent as SubscribePacket
+      requested/TopicQos := subscription.topics.first
+      codes := (packet as SubAckPacket).qos
+      if codes.size != 1: throw (ProtocolError "SUBACK count")
+      result = codes.first
+      if is-failure_ result:
+        forget-subscription_ subscription
+        failure = rejection_ "SUBSCRIPTION_REJECTED" --code=result --acknowledgment=packet
+            --topic=requested.topic
+        result = null
+      else if result > requested.max-qos:
         throw (ProtocolError "SUBACK exceeds requested QoS")
-      subscriptions_[filter] = ack.qos.first
     else:
       if packet is not UnsubAckPacket: throw (ProtocolError "expected UNSUBACK")
-      subscriptions_.remove (sent as UnsubscribePacket).topics.first
-    pending_.remove id
-    state_.complete operation --value=(packet is SubAckPacket ? (packet as SubAckPacket).qos.first : null)
+      codes := (packet as UnsubAckPacket).reason-codes
+      if codes.size > 1: throw (ProtocolError "UNSUBACK count")
+      if not codes.is-empty and is-failure_ codes.first:
+        failure = rejection_ "UNSUBSCRIPTION_REJECTED" --code=codes.first --acknowledgment=packet
+            --topic=(sent as UnsubscribePacket).topics.first
+    // First, so that the client sends the operation again if there isn't enough memory.
+    state_.complete operation --value=result --failure=failure
+    if operation.in-flight: in-flight_--
+    pending_.remove packet.packet-id
+    if failure and operation.internal: throw failure
+    return false
+
+  static is-failure_ code/int -> bool:
+    return code >= SubAckPacket.FAILED-SUBSCRIPTION-QOS
