@@ -18,7 +18,10 @@ Each named function describes a behavior. Files group behaviors by boundary:
 - `lifetime-test`: persistent completion, concurrent observers, fake timestamps.
 - `client-test`: delivery, reconnection, session restoration, shutdown, rejection.
 - `client-failures-test`: ACK during writes, uncertain writes, backoff cancellation,
-  exhaustion, authentication, bounded inboxes, missing PINGRESP.
+  exhaustion, authentication, delayed acknowledgments, missing PINGRESP.
+- `backpressure-test`: slow, stuck, canceled, and several consumers, bounded inboxes,
+  closing and losing the connection while the reader is paused, default limits.
+- `stalled-consumer-test`: consumers that take no messages for several keep-alive intervals.
 - `broker-test`: offline capacity, retained ownership, malformed clients, expiry,
   wills, connection/subscription limits, connection replacement.
 - `file-store-test`: real files, cache eviction, corruption, failed writes, quotas,
@@ -26,7 +29,8 @@ Each named function describes a behavior. Files group behaviors by boundary:
 - `interop.toit`: the client against Mosquitto and Mosquitto clients against the broker.
 
 Pure keepalive tests advance timestamps. One client test exercises the real ping
-deadline through the scheduler; it waits for packets/results and does not sleep.
+deadline through the scheduler; it waits for packets/results and does not sleep. The
+backpressure tests need slow consumers, and sleep for that.
 Protocol scenarios use bounded outer deadlines as deadlock guards. No test depends
 on counting arbitrary scheduler yields to infer that a broker is idle.
 

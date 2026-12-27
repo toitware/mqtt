@@ -117,7 +117,7 @@ authentication-is-not-retried:
   expect-equals "CONNECTION_REFUSED" failure.kind
   expect-equals 1 connector.attempts
 
-inbox-overflow-is-observable:
+full-inbox-delays-the-acknowledgment:
   peer := Peer
   connector := ScriptConnector
   connector.links.add peer.client-link
@@ -129,11 +129,16 @@ inbox-overflow-is-observable:
   peer.send (PublishPacket "x" #[1] --qos=1 --retain=false --packet-id=1)
   expect peer.receive is PubAckPacket
   peer.send (PublishPacket "x" #[2] --qos=1 --retain=false --packet-id=2)
-  failure := catch: client.wait-closed
-  expect failure is mqtt.CapacityError
+  // The second message has to wait. Another packet shows that it isn't acknowledged.
+  (client.publish "y" #[] --qos=0).wait
+  expect peer.receive is PublishPacket
   expect-equals #[1] client.receive.payload
-  expect-identical failure (catch: client.receive)
-  expect-null peer.receive
+  ack := peer.receive as PubAckPacket
+  expect-equals 2 ack.packet-id
+  expect-equals #[2] client.receive.payload
+  client.close --force
+  client.wait-closed
+  expect-null client.last-connection-error
 
 missing-pong-fails-the-connection:
   peer := Peer
@@ -157,5 +162,5 @@ main:
     close-interrupts-backoff
     retry-exhaustion-fails-queued-work
     authentication-is-not-retried
-    inbox-overflow-is-observable
+    full-inbox-delays-the-acknowledgment
     missing-pong-fails-the-connection

@@ -9,6 +9,13 @@ A timeout or cancellation while waiting does not cancel delivery. MQTT may alrea
   have delivered a message even when its acknowledgement has not arrived.
 */
 interface Receipt:
+  /**
+  Waits for completion, returning the result or throwing its failure.
+
+  Also throws while the application takes no messages from the full inbox of the client. The
+    kind of that error is CONSUMER_STALLED. It isn't the result: the operation stays pending,
+    and this method can be called again. See the `receive` method of the client.
+  */
   wait -> any
   is-complete -> bool
 
@@ -17,12 +24,22 @@ monitor Completion_ implements Receipt:
   done_/bool := false
   value_/any := null
   failure_/any := null
+  interruption_/any := null
 
-  /** Waits for completion, returning the result or throwing its failure. */
+  /** See $Receipt.wait. */
   wait -> any:
-    await: done_
+    await: done_ or interruption_
+    if not done_: throw interruption_
     if failure_: throw failure_
     return value_
+
+  /**
+  Lets all calls to $wait throw the $error, now and later, but doesn't complete the operation.
+
+  Ends that if the $error is null.
+  */
+  interrupt error/any -> none:
+    interruption_ = error
 
   /** Whether this operation has completed. */
   is-complete -> bool:
