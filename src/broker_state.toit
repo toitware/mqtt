@@ -2,10 +2,15 @@
 // Use of this source code is governed by an MIT-style license that can be
 // found in the LICENSE file.
 
+import uuid show Uuid
 import .errors
+import .last-will
 import .link
 import .packets
 import .payload-store
+import .properties
+import .shared-subscriptions
+import .topic-qos
 import .topics
 
 /** Explicit limits for an embedded broker. All counts include offline state. */
@@ -15,6 +20,8 @@ class BrokerLimits:
   subscriptions/int
   filter-bytes/int
   queued-per-session/int
+  /** The number of messages with QoS 2 for which a client hasn't completed the handshake. */
+  unreleased-per-session/int
   deliveries/int
   retained/int
   payload-bytes/int
@@ -26,7 +33,8 @@ class BrokerLimits:
   write-timeout/Duration
   idle-timeout/Duration
   constructor --.connections=4 --.sessions=8 --.subscriptions=16
-      --.filter-bytes=2048 --.queued-per-session=16 --.deliveries=64
+      --.filter-bytes=2048 --.queued-per-session=16
+      --.unreleased-per-session=64 --.deliveries=64
       --.retained=16 --.payload-bytes=32_768 --.packet-bytes=4096
       --.topic-bytes=256 --.client-id-bytes=128
       --.session-expiry=(Duration --h=1)
@@ -34,32 +42,102 @@ class BrokerLimits:
       --.write-timeout=(Duration --s=5)
       --.idle-timeout=(Duration --s=300):
     [connections, sessions, subscriptions, filter-bytes, queued-per-session,
+      unreleased-per-session,
       deliveries, retained, payload-bytes, packet-bytes, topic-bytes, client-id-bytes].do:
       if it < 1: throw "INVALID_ARGUMENT"
     if queued-per-session > 0xffff: throw "INVALID_ARGUMENT"
     if session-expiry.in-us < 0 or handshake-timeout.in-us <= 0 or write-timeout.in-us <= 0 or idle-timeout.in-us <= 0:
       throw "INVALID_ARGUMENT"
 
-class Delivery_:
-  key/int
+/** A message in the store. All its deliveries share this object. */
+class StoredMessage_:
   topic/string
   qos/int
+  /** Whether the publisher set the retain flag. */
   retain/bool
-  id/int?
+  /** The number of bytes in front of the payload that contain the MQTT 5 properties. */
+  properties-size/int
+  payload-size/int
+  /** The time the message is useful after it was published. */
+  expiry-us/int?
+  /** When the message expires. Set when it is published. */
+  expires-at/int? := null
+  /** The key of the properties and the payload. Null while there is no reference to them. */
+  key/int? := null
+
+  constructor .topic .qos --.retain --.properties-size --.payload-size --.expiry-us:
+
+  is-expired now/int -> bool: return expires-at != null and now >= expires-at
+
+class Delivery_:
+  message/StoredMessage_
+  qos/int
+  retain/bool
+  /** The MQTT 5 identifiers of the subscriptions that match the message. */
+  subscription-ids/List
+  /** The complete filter, if the message is for a shared subscription. */
+  share/string?
+  id/int? := null
+  /** Whether the client owns a message with QoS 2. It isn't in the store anymore. */
+  is-released/bool := false
   sent-generation/int := -1
-  constructor .key .topic .qos --.retain=false --.id=null:
+  constructor .message .qos --.retain --.subscription-ids --.share=null:
+
+  /** Whether the client doesn't need the message anymore. It must get the ones that it might know. */
+  is-expired now/int -> bool: return sent-generation == -1 and message.is-expired now
+
+class Subscription_:
+  entry/TopicQos
+  /** The MQTT 5 identifier that the client chose for this subscription. */
+  id/int?
+  /** Whether other sessions also receive messages for it. See $SharedSubscriptions. */
+  is-shared/bool
+  constructor .entry .id --.is-shared:
+
+  qos -> int: return entry.max-qos
 
 class BrokerSession_:
   id/string
-  clean/bool
-  filters/Map := {:}
+  /** How long the session survives without a connection. */
+  expiry-us/int := 0
+  /** The number of unacknowledged messages that the client accepts. */
+  receive-maximum/int := 0xffff
+  /** The $Subscription_ for each filter. */
+  subscriptions/Map := {:}
   deliveries/List := []
+  /** The identifiers of messages with QoS 2 that the client might send again. */
+  unreleased/Set := {}
   connection/PacketConnection_? := null
   generation/int := 0
   next-id/int := 1
   disconnected-at/int := 0
-  will/Delivery_? := null
-  constructor .id .clean:
+  will/StoredMessage_? := null
+  will-delay-us/int := 0
+  constructor .id:
+
+  expires-at -> int: return disconnected-at + expiry-us
+
+  /** The time to publish the will of a disconnected session. It never outlives the session. */
+  will-at -> int?: return will and disconnected-at + (min will-delay-us expiry-us)
+
+  /** The next message to send, or null if there is none, or the client must first acknowledge others. */
+  next-delivery -> Delivery_?:
+    in-flight := 0
+    deliveries.do: | delivery/Delivery_ |
+      if delivery.sent-generation != generation:
+        needs-room := delivery.qos > 0 and not delivery.is-released
+        return needs-room and in-flight >= receive-maximum ? null : delivery
+      if delivery.qos > 0: in-flight++
+    return null
+
+/** The result of $BrokerState_.attach. */
+class Attachment_:
+  session/BrokerSession_
+  /** The connection. Any other generation of the session is a different connection. */
+  generation/int
+  /** Whether the session existed already. */
+  resumed/bool
+  constructor .session .generation --.resumed:
 
 /**
 Owns routing metadata, payload references, and atomic resource admission.
@@ -67,189 +145,336 @@ Owns routing metadata, payload references, and atomic resource admission.
 No socket operation runs under this monitor. Storage operations are serialized
   here; the backend must not invoke MQTT methods. A subscriber cannot block a
   publisher by doing network I/O while holding the state lock.
+
+All versions of the protocol share this state, and can exchange messages. A client that
+  uses MQTT 3.1.1 simply never sets the MQTT 5 options.
 */
 monitor BrokerState_:
   limits_/BrokerLimits
   pool_/PayloadPool_
+  /** Null if the broker doesn't support shared subscriptions, which only exist in MQTT 5. */
+  shared_/SharedSubscriptions?
   sessions_/Map := {:}
+  /** The $StoredMessage_ for each topic that has a retained message. */
   retained_/Map := {:}
   delivery-count_/int := 0
-  anonymous_/int := 0
   dropped-wills/int := 0
-  constructor .limits_ store/PayloadStore:
+  dropped-messages/int := 0
+  closed_/bool := false
+  constructor .limits_ store/PayloadStore .shared_=null:
     pool_ = PayloadPool_ store limits_.payload-bytes
 
-  previous id/string -> PacketConnection_?:
-    session := sessions_.get id
-    return session and session.connection
+  /**
+  Attaches a new connection to the session of the client.
 
-  publish-from session/BrokerSession_ generation/int packet/PublishPacket:
-    check-current_ session generation
-    publish_ packet
-
-  attach request/ConnectPacket connection/PacketConnection_ now/int -> List:
+  If the session has another connection, then the generation of that one isn't valid
+    anymore. Its writer notices that, and closes it.
+  */
+  attach request/ConnectPacket connection/PacketConnection_ now/int -> Attachment_:
     expire_ now
     id := request.client-id
     if id.size > limits_.client-id-bytes: throw (CapacityError "client identifier")
     if id == "":
       while true:
-        id = "anonymous-$(anonymous_++)"
+        // Nobody must be able to guess the identifier, and take over the session.
+        id = "anonymous-$Uuid.random"
         if not sessions_.contains id: break
     session/BrokerSession_? := sessions_.get id
-    old/PacketConnection_? := session and session.connection
-    present := session != null and not request.clean-session and not session.clean
+    // A session that isn't kept ends with its connection.
+    resumed := session != null and not request.clean-session and session.expiry-us > 0
     if session:
       session.generation++
       session.connection = null
-      session.deliveries.copy.do: | delivery/Delivery_ |
-        if delivery.qos == 0: remove-delivery_ session delivery
-      finish-will_ session --publish=true
-      if not present:
+      // If this attempt fails, then the session stays disconnected. The old connection
+      // doesn't set the time anymore, since the generation has changed.
+      session.disconnected-at = now
+      drop-unacknowledged_ session
+      finish-will_ session now --publish=(not resumed or session.will-delay-us == 0)
+      if not resumed:
         discard_ session
         session = null
     created := not session
     if not session:
       if sessions_.size >= limits_.sessions: throw (CapacityError "sessions")
-      session = BrokerSession_ id request.clean-session
+      session = BrokerSession_ id
       sessions_[id] = session
-    success := false
-    try:
-      if request.last-will:
-        will := request.last-will
-        check-topic_ will.topic
-        key := pool_.add will.payload 1
-        session.will = Delivery_ key will.topic will.qos --retain=will.retain
-      session.connection = connection
-      session.generation++
-      success = true
-      return [session, session.generation, present, old]
-    finally:
-      if not success and created: discard_ session
+    defer: | is-exception _ |
+      if is-exception:
+        finish-will_ session now --no-publish
+        if created: discard_ session
+    if request.last-will: store-will_ session request.last-will
+    session.connection = connection
+    session.expiry-us = requested-expiry-us_ request
+    session.receive-maximum = 0xffff
+    if request.properties:
+      session.receive-maximum = request.properties[Properties.RECEIVE-MAXIMUM] or 0xffff
+    return Attachment_ session (++session.generation) --resumed=resumed
+
+  /** MQTT 3.1.1 clients don't choose a time; their sessions are either kept or not. */
+  requested-expiry-us_ request/ConnectPacket -> int:
+    if request.properties: return limited-expiry-us_ (request.properties[Properties.SESSION-EXPIRY] or 0)
+    return request.clean-session ? 0 : limits_.session-expiry.in-us
+
+  limited-expiry-us_ seconds/int -> int:
+    return min limits_.session-expiry.in-us (seconds * 1_000_000)
+
+  /** Changes the expiry of a session. MQTT 5 clients can do that when they disconnect. */
+  set-expiry session/BrokerSession_ generation/int seconds/int:
+    check-current_ session generation
+    if session.expiry-us == 0 and seconds != 0: throw (ProtocolError "session expiry was zero")
+    session.expiry-us = limited-expiry-us_ seconds
 
   detach session/BrokerSession_ generation/int now/int --graceful/bool:
     if session.generation != generation: return
     session.connection = null
     session.disconnected-at = now
-    finish-will_ session --publish=(not graceful)
-    // QoS 0 messages do not survive loss of their connection.
+    // Otherwise the will is published later; see $expire.
+    if graceful or session.will-at == now: finish-will_ session now --publish=(not graceful)
+    drop-unacknowledged_ session
+    if session.expiry-us == 0: discard_ session
+
+  /** QoS 0 messages do not survive loss of their connection. */
+  drop-unacknowledged_ session/BrokerSession_:
     session.deliveries.copy.do: | delivery/Delivery_ |
       if delivery.qos == 0: remove-delivery_ session delivery
-    if session.clean: discard_ session
 
-  finish-will_ session/BrokerSession_ --publish/bool:
+  store-will_ session/BrokerSession_ will/LastWill:
+    check-topic_ will.topic
+    content := content_ will.payload will.properties
+    message := new-message_ will.topic will.qos will.payload will.properties --retain=will.retain
+        --content=content
+    message.key = pool_.add content 1
+    session.will = message
+    delay := will.properties ? will.properties[Properties.WILL-DELAY] : null
+    session.will-delay-us = (delay or 0) * 1_000_000
+
+  finish-will_ session/BrokerSession_ now/int --publish/bool:
     will := session.will
     if not will: return
     session.will = null
-    try:
-      if publish:
-        packet := PublishPacket will.topic (pool_.get will.key) --qos=will.qos --retain=will.retain --packet-id=(will.qos == 1 ? 1 : null)
-        failure := catch: publish_ packet --existing-key=will.key
-        if failure:
-          if failure is not CapacityError: throw failure
-          // A disconnected publisher cannot retry its will. This loss is observable.
-          dropped-wills++
-    finally:
-      pool_.release will.key
+    defer: pool_.release will.key
+    if not publish: return
+    failure := catch: route_ will null now
+    if failure:
+      if failure is not CapacityError: throw failure
+      // A disconnected publisher cannot retry its will. This loss is observable.
+      dropped-wills++
 
-  publish packet/PublishPacket:
-    publish_ packet
+  publish packet/PublishPacket now/int:
+    publish_ packet now --publisher=null
 
-  publish_ packet/PublishPacket --existing-key/int?=null:
+  publish-from session/BrokerSession_ generation/int packet/PublishPacket now/int:
+    check-current_ session generation
+    if packet.qos == 2:
+      // The message was already published.
+      if session.unreleased.contains packet.packet-id: return
+      if session.unreleased.size >= limits_.unreleased-per-session:
+        throw (CapacityError "unreleased messages")
+      // First, since this is the only step that can be undone if there isn't enough memory.
+      session.unreleased.add packet.packet-id
+    defer: | is-exception _ |
+      if is-exception and packet.qos == 2: session.unreleased.remove packet.packet-id
+    publish_ packet now --publisher=session
+
+  /** Notes that the client won't send the message again. Returns whether it was known. */
+  release-message session/BrokerSession_ generation/int id/int -> bool:
+    check-current_ session generation
+    session.unreleased.remove id --if-absent=: return false
+    return true
+
+  publish_ packet/PublishPacket now/int --publisher/BrokerSession_?:
     check-topic_ packet.topic
+    content := content_ packet.payload packet.properties
+    message := new-message_ packet.topic packet.qos packet.payload packet.properties
+        --retain=packet.retain
+        --content=content
+    route_ message content now --publisher=publisher
+
+  /** The bytes for the store. The properties are in front of the payload, and use the same budget. */
+  static content_ payload/ByteArray properties/Properties? -> ByteArray:
+    return properties ? properties.forwarded-bytes + payload : payload
+
+  static new-message_ topic/string qos/int payload/ByteArray properties/Properties? -> StoredMessage_
+      --retain/bool --content/ByteArray:
+    expiry := properties ? properties[Properties.MESSAGE-EXPIRY] : null
+    return StoredMessage_ topic qos --retain=retain
+        --payload-size=payload.size
+        --properties-size=(content.size - payload.size)
+        --expiry-us=(expiry and expiry * 1_000_000)
+
+  /**
+  Queues the $message for all subscribers.
+
+  Throws if one of them doesn't have enough room, unless the message has QoS 0 for it. Then it
+    just doesn't get the message.
+
+  The $content is null if the message is already in the store.
+  */
+  route_ message/StoredMessage_ content/ByteArray? now/int --publisher/BrokerSession_?=null:
+    if message.expiry-us: message.expires-at = now + message.expiry-us
     recipients := []
     sessions_.do --values: | session/BrokerSession_ |
-      qos := -1
-      session.filters.do: | filter/string max-qos/int |
-        if matches filter packet.topic: qos = max qos (min packet.qos max-qos)
-      if qos < 0 or (qos == 0 and not session.connection): continue.do
-      check-deliveries_ session 1
-      recipients.add [session, qos]
+      delivery := match_ session message --is-publisher=(identical session publisher)
+      if not delivery or (delivery.qos == 0 and not session.connection): continue.do
+      if not has-room_ session --others=recipients.size:
+        if delivery.qos > 0: throw (CapacityError "queued deliveries")
+        dropped-messages++
+        continue.do
+      recipients.add [session, delivery]
+    if shared_:
+      shared_.add-recipients message recipients: | session/BrokerSession_ |
+        // The session might already receive this message for another subscription.
+        added := 0
+        recipients.do: if identical it[0] session: added++
+        session.deliveries.size + added < limits_.queued-per-session
     if delivery-count_ + recipients.size > limits_.deliveries: throw (CapacityError "deliveries")
-    keep := packet.retain and packet.payload.size > 0
-    if keep and not retained_.contains packet.topic and retained_.size >= limits_.retained:
-      throw (CapacityError "retained topics")
-    references := recipients.size + (keep ? 1 : 0)
-    key/int? := null
-    // Preflight all recipients before storing or changing any ownership.
-    if references > 0:
-      if existing-key:
-        key = existing-key
-        references.repeat: pool_.retain key
-      else:
-        key = pool_.add packet.payload references
-    recipients.do: | entry |
-      session/BrokerSession_ := entry[0]
-      qos/int := entry[1]
-      delivery := Delivery_ key packet.topic qos --id=(qos == 1 ? allocate-id_ session : null)
-      session.deliveries.add delivery
-      delivery-count_++
-    if packet.retain:
-      old/Delivery_? := retained_.get packet.topic
-      if keep: retained_[packet.topic] = Delivery_ key packet.topic packet.qos --retain
-      else: retained_.remove packet.topic
-      if old: pool_.release old.key
+    old/StoredMessage_? := message.retain ? (retained_.get message.topic) : null
+    keep := message.retain and message.payload-size > 0
+    if keep and not old and retained_.size >= limits_.retained: throw (CapacityError "retained topics")
+    // All recipients have room. From here on, only the memory can run out.
+    if keep or not recipients.is-empty:
+      // This function has its own reference, which it releases at the end.
+      if content: message.key = pool_.add content 1
+      else: pool_.retain message.key
+      defer: pool_.release message.key
+      recipients.do: | entry/List |
+        add-delivery_ entry[0] entry[1]
+        pool_.retain message.key
+      if keep:
+        retained_[message.topic] = message
+        pool_.retain message.key
+    if message.retain and not keep: retained_.remove message.topic
+    if old: pool_.release old.key
 
-  subscribe session/BrokerSession_ generation/int packet/SubscribePacket -> List:
+  /** Returns the delivery for a $session, or null if it has no subscription for the $message. */
+  static match_ session/BrokerSession_ message/StoredMessage_ --is-publisher/bool -> Delivery_?:
+    qos := -1
+    retain := false
+    ids := []
+    session.subscriptions.do --values: | subscription/Subscription_ |
+      if subscription.is-shared: continue.do
+      if not matches subscription.entry.topic message.topic: continue.do
+      if is-publisher and subscription.entry.no-local: continue.do
+      qos = max qos (min message.qos subscription.qos)
+      if subscription.entry.retain-as-published: retain = message.retain
+      if subscription.id: ids.add subscription.id
+    return qos < 0 ? null : Delivery_ message qos --retain=retain --subscription-ids=ids
+
+  add-delivery_ session/BrokerSession_ delivery/Delivery_:
+    if delivery.qos > 0: delivery.id = allocate-id_ session
+    session.deliveries.add delivery
+    delivery-count_++
+
+  subscribe session/BrokerSession_ generation/int packet/SubscribePacket now/int -> List:
     check-current_ session generation
-    results := []
-    packet.topics.do: | topic-qos |
-      failure := catch: subscribe_ session topic-qos.topic topic-qos.max-qos
-      if failure:
-        if failure is not CapacityError: throw failure
-        results.add 0x80
-      else:
-        results.add topic-qos.max-qos
-    return results
+    id := packet.properties ? packet.properties[Properties.SUBSCRIPTION-ID] : null
+    return packet.topics.map: | entry/TopicQos |
+      is-shared := shared_ and packet.properties != null and shared_.is-shared entry.topic
+      subscription := Subscription_ entry id --is-shared=(is-shared == true)
+      failure := catch: subscribe_ session subscription now
+      if failure and failure is not CapacityError: throw failure
+      failure ? SubAckPacket.FAILED-SUBSCRIPTION-QOS : subscription.qos
 
-  subscribe_ session/BrokerSession_ filter/string qos/int:
+  subscribe_ session/BrokerSession_ subscription/Subscription_ now/int:
+    filter := subscription.entry.topic
     check-topic_ filter
-    if not session.filters.contains filter:
-      if session.filters.size >= limits_.subscriptions: throw (CapacityError "subscriptions")
+    is-new := not session.subscriptions.contains filter
+    if is-new:
+      if session.subscriptions.size >= limits_.subscriptions: throw (CapacityError "subscriptions")
       size := filter.size
-      session.filters.do --keys: size += it.size
+      session.subscriptions.do --keys: size += it.size
       if size > limits_.filter-bytes: throw (CapacityError "subscription bytes")
-    retained := retained_.values.filter: matches filter it.topic
+    handling := subscription.entry.retain-handling
+    retained := []
+    if not subscription.is-shared and (handling == 0 or (handling == 1 and is-new)):
+      retained = retained_.values.filter: | message/StoredMessage_ |
+        (matches filter message.topic) and not message.is-expired now
     check-deliveries_ session retained.size
-    retained.do: | entry/Delivery_ |
-      delivery-qos := min qos entry.qos
-      delivery := Delivery_ entry.key entry.topic delivery-qos --retain
-          --id=(delivery-qos == 1 ? allocate-id_ session : null)
-      pool_.retain entry.key
-      session.deliveries.add delivery
-      delivery-count_++
-    session.filters[filter] = qos
+    ids := subscription.id ? [subscription.id] : []
+    retained.do: | message/StoredMessage_ |
+      add-delivery_ session
+          Delivery_ message (min subscription.qos message.qos) --retain --subscription-ids=ids
+      pool_.retain message.key
+    session.subscriptions[filter] = subscription
+    if subscription.is-shared:
+      defer: | is-exception _ |
+        if is-exception: session.subscriptions.remove filter
+      shared_.add session filter
+    else if shared_:
+      // The client might have used MQTT 5 before.
+      shared_.remove session filter
 
-  unsubscribe session/BrokerSession_ generation/int packet/UnsubscribePacket:
+  /** Returns the reason codes for MQTT 5 clients. */
+  unsubscribe session/BrokerSession_ generation/int packet/UnsubscribePacket -> List:
     check-current_ session generation
-    packet.topics.do: session.filters.remove it
+    return packet.topics.map: | filter/string |
+      existed := session.subscriptions.contains filter
+      session.subscriptions.remove filter
+      if shared_: shared_.remove session filter
+      existed ? 0 : 0x11  // "No subscription existed".
 
+  /**
+  Waits for the next message for the client.
+
+  Returns the $Delivery_ and its packet, or null if the connection isn't the current one of the
+    session anymore.
+  */
   next session/BrokerSession_ generation/int -> List?:
-    await: session.generation != generation or not session.connection or
-        (session.deliveries.any: it.sent-generation != generation)
-    if session.generation != generation or not session.connection: return null
-    delivery/Delivery_ := (session.deliveries.filter: it.sent-generation != generation).first
-    duplicate := delivery.sent-generation != -1 and delivery.qos == 1
-    delivery.sent-generation = generation
-    payload := pool_.get delivery.key
-    packet := PublishPacket delivery.topic payload --qos=delivery.qos --retain=delivery.retain
-        --packet-id=delivery.id
-        --duplicate=duplicate
-    return [delivery, packet]
+    while true:
+      await: not is-current_ session generation or session.next-delivery != null
+      if not is-current_ session generation: return null
+      delivery := session.next-delivery
+      message := delivery.message
+      now := Time.monotonic-us
+      if delivery.is-expired now:
+        remove-delivery_ session delivery
+        continue
+      duplicate := delivery.sent-generation != -1 and delivery.qos > 0
+      delivery.sent-generation = generation
+      if delivery.is-released: return [delivery, PubRelPacket --packet-id=delivery.id]
+      content := pool_.get message.key
+      properties := session.connection.wire.message-properties content[..message.properties-size]
+          --expiry-us=(message.expires-at and (max 0 (message.expires-at - now)))
+          --subscription-ids=delivery.subscription-ids
+      packet := PublishPacket message.topic content[message.properties-size..]
+          --qos=delivery.qos
+          --retain=delivery.retain
+          --packet-id=delivery.id
+          --duplicate=duplicate
+          --properties=properties
+      return [delivery, packet]
 
-  sent session/BrokerSession_ generation/int delivery/Delivery_:
+  /** Releases a message that doesn't need an acknowledgment, or that the client can't $accept. */
+  sent session/BrokerSession_ generation/int delivery/Delivery_ --accept/bool:
     if session.generation != generation: return
-    if delivery.qos == 0 and session.deliveries.contains delivery:
+    if (delivery.qos == 0 or not accept) and session.deliveries.contains delivery:
       remove-delivery_ session delivery
 
-  ack session/BrokerSession_ generation/int packet/PubAckPacket:
+  /** Handles an acknowledgment. Returns the answer, or null if there is none. */
+  ack session/BrokerSession_ generation/int packet/PublishResponsePacket -> Packet?:
     check-current_ session generation
-    found := session.deliveries.filter: it.id == packet.packet-id
-    delivery := found.is-empty ? null : found.first
-    if delivery and delivery.sent-generation == generation:
-      remove-delivery_ session delivery
+    id := packet.packet-id
+    delivery/Delivery_? := null
+    session.deliveries.do: if it.id == id and it.sent-generation == generation: delivery = it
+    if packet is PubRecPacket:
+      // The client waits for an answer, even if it's for a message that we don't know.
+      if not delivery or delivery.qos != 2:
+        return PubRelPacket --packet-id=id --reason-code=PublishResponsePacket.UNKNOWN-ID
+      if packet.reason-code < 0x80:
+        if not delivery.is-released:
+          delivery.is-released = true
+          pool_.release delivery.message.key
+        return PubRelPacket --packet-id=id
+    else if delivery and (packet is PubCompPacket) != delivery.is-released:
+      throw (ProtocolError "unexpected acknowledgment")
+    if delivery: remove-delivery_ session delivery
+    return null
+
+  is-current_ session/BrokerSession_ generation/int -> bool:
+    return session.generation == generation and session.connection != null
 
   check-current_ session/BrokerSession_ generation/int:
-    if session.generation != generation or not session.connection: throw (ConnectionError "REPLACED_CONNECTION" null)
+    if not is-current_ session generation: throw (ConnectionError "REPLACED_CONNECTION" null)
 
   check-topic_ topic/string:
     if topic.size > limits_.topic-bytes: throw (CapacityError "topic bytes")
@@ -257,6 +482,10 @@ monitor BrokerState_:
   check-deliveries_ session/BrokerSession_ count/int:
     if session.deliveries.size + count > limits_.queued-per-session or delivery-count_ + count > limits_.deliveries:
       throw (CapacityError "queued deliveries")
+
+  /** Whether the $session can take a message, if the same message is also for $others sessions. */
+  has-room_ session/BrokerSession_ --others/int -> bool:
+    return session.deliveries.size < limits_.queued-per-session and delivery-count_ + others < limits_.deliveries
 
   allocate-id_ session/BrokerSession_ -> int:
     0xffff.repeat:
@@ -266,27 +495,72 @@ monitor BrokerState_:
     throw (CapacityError "packet identifiers")
 
   remove-delivery_ session/BrokerSession_ delivery/Delivery_:
-    pool_.release delivery.key
+    if not delivery.is-released: pool_.release delivery.message.key
     session.deliveries.remove delivery
     delivery-count_--
 
   discard_ session/BrokerSession_:
-    session.deliveries.copy.do: remove-delivery_ session it
+    if shared_: session.subscriptions.do --keys: shared_.remove session it
+    session.deliveries.copy.do: | delivery/Delivery_ |
+      // The session must go away, even if there isn't enough memory to save its messages.
+      if shared_ and delivery.share: catch: reassign_ delivery
+      remove-delivery_ session delivery
     sessions_.remove session.id
+
+  /** Gives a shared message to another session, if there is one. */
+  reassign_ delivery/Delivery_ -> none:
+    heir := shared_.reassign delivery: it.deliveries.size < limits_.queued-per-session
+    if not heir: return
+    add-delivery_ heir[0] heir[1]
+    pool_.retain delivery.message.key
 
   expire_ now/int:
     sessions_.values.do: | session/BrokerSession_ |
-      if not session.connection and now - session.disconnected-at >= limits_.session-expiry.in-us:
-        discard_ session
+      if session.connection: continue.do
+      is-expired := now >= session.expires-at
+      if is-expired or (session.will and now >= session.will-at): finish-will_ session now --publish
+      if is-expired: discard_ session
+    sessions_.do --values: | session/BrokerSession_ |
+      if not (session.deliveries.any: it.is-expired now): continue.do
+      (session.deliveries.filter: it.is-expired now).do: remove-delivery_ session it
+    retained_.values.do: | message/StoredMessage_ |
+      if message.is-expired now:
+        retained_.remove message.topic
+        pool_.release message.key
 
+  /** Ends expired sessions, removes expired retained messages, and publishes delayed wills. */
   expire now/int:
     expire_ now
 
+  /** Waits until there is something to do for $expire. Returns false if the broker was closed. */
+  wait-expired -> bool:
+    while not closed_:
+      time := next-expiry_
+      if time and time <= Time.monotonic-us: return true
+      if time: try-await --deadline=time: closed_ or next-expiry_ != time
+      else: await: closed_ or next-expiry_ != null
+    return false
+
+  /** The next time that $expire has something to do. */
+  next-expiry_ -> int?:
+    result/int? := null
+    consider := : | time/int? | if time and (not result or time < result): result = time
+    sessions_.do --values: | session/BrokerSession_ |
+      if not session.connection:
+        consider.call session.expires-at
+        consider.call session.will-at
+      session.deliveries.do: | delivery/Delivery_ |
+        if delivery.sent-generation == -1: consider.call delivery.message.expires-at
+    retained_.do --values: | message/StoredMessage_ | consider.call message.expires-at
+    return result
+
   stats -> Map:
     return {"sessions": sessions_.size, "deliveries": delivery-count_, "retained": retained_.size,
-      "payload-bytes": pool_.bytes, "dropped-wills": dropped-wills}
+      "payload-bytes": pool_.bytes, "dropped-wills": dropped-wills,
+      "dropped-messages": dropped-messages}
 
   close:
+    closed_ = true
     sessions_.do --values:
       it.connection = null
     sessions_.clear
