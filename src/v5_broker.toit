@@ -250,5 +250,5 @@ class ClientAuthentication_:
 
   /** Runs code of the application. Any failure means that the client isn't authenticated. */
   static guard_ [block] -> none:
-    failure := catch --unwind=(: it == DEADLINE-EXCEEDED-ERROR): block.call
+    failure := catch --unwind=(: it == DEADLINE-EXCEEDED-ERROR or is-memory-error_ it): block.call
     if failure: throw v3.NotAuthorizedError_

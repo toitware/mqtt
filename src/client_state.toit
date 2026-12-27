@@ -234,10 +234,11 @@ monitor ClientState_:
     return null
 
   complete operation/Operation_ --value=null --failure=null:
+    // First, since this can run out of memory. The operation must not get lost.
+    operation.receipt.complete value --failure=failure
     if not operation.internal and active_.contains operation:
       active_.remove operation
       bytes_ -= operation.bytes
-    operation.receipt.complete value --failure=failure
 
   receive -> PublishPacket?:
     await: terminal_ or not incoming_.is-empty

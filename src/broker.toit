@@ -185,23 +185,41 @@ class Broker:
       retry-out-of-memory_: tasks_.pause ACCEPT-RETRY-DELAY_
 
   serve-background_ link/Link:
-    is-added := false
     defer: | is-exception _ |
       if is-exception:
         retry-out-of-memory_: link.close
-        if is-added: retry-out-of-memory_: tasks_.remove link
-    is-added = tasks_.add link
-    if not is-added:
+        // The link might be in there, even if adding it threw.
+        retry-out-of-memory_: tasks_.remove link
+    if not tasks_.add link:
       link.close
       return
+    client := ServedClient_ (PacketConnection_ link wire_ --write-timeout=limits_.write-timeout)
     task --background::
-      failure := catch: serve_ link
-      critical-do:
-        retry-out-of-memory_: link.close
-        if failure and not tasks_.stopping:
-          retry-out-of-memory_: tasks_.report failure
-          if failure is StorageError: retry-out-of-memory_: stop_ --reason=failure
-        retry-out-of-memory_: tasks_.remove link
+      failure/any := null
+      retry-out-of-memory_:
+        // If there isn't enough memory to start, then nothing has happened yet.
+        if not client.is-started: failure = catch: serve_ client
+      release_ client failure
+
+  /**
+  Releases everything that belongs to the $client, which failed or is gone.
+
+  Runs after $serve_ has returned. A cleanup in there would need a larger stack, for which there
+    might not be enough memory.
+  */
+  release_ client/ServedClient_ failure/any -> none:
+    link := client.connection.link
+    if client.writer: retry-out-of-memory_: client.writer.cancel
+    retry-out-of-memory_: link.close
+    if client.attachment:
+      detach-failure := retry-out-of-memory_:
+        state_.detach client.attachment.session client.attachment.generation Time.monotonic-us
+            --graceful=(client.is-graceful or tasks_.stopping)
+      if detach-failure: failure = detach-failure
+    if client.writer-failure is StorageError: failure = client.writer-failure
+    if failure is StorageError: retry-out-of-memory_: stop_ --reason=failure
+    if failure and not tasks_.stopping: retry-out-of-memory_: tasks_.report failure
+    retry-out-of-memory_: tasks_.remove link
 
   // The following methods are the differences between the versions of the protocol. The
   // broker in 'v5-broker.toit' overrides them.
@@ -241,10 +259,11 @@ class Broker:
   /** Tells the client why its connection is closed. */
   farewell_ request/ConnectPacket connection/PacketConnection_ failure/any -> none:
 
-  serve_ link/Link:
-    connection := PacketConnection_ link wire_ --write-timeout=limits_.write-timeout
+  /** Handles the packets of a $client until it disconnects. See also $release_. */
+  serve_ client/ServedClient_ -> none:
+    client.is-started = true
+    connection := client.connection
     request/ConnectPacket? := null
-    attachment/Attachment_? := null
     failure := catch:
       with-timeout limits_.handshake-timeout:
         packet := connection.read --expected-kind=ConnectPacket.TYPE
@@ -252,7 +271,7 @@ class Broker:
         request = packet as ConnectPacket
         connection.wire = wire-for_ request
         authorize_ request connection
-      attachment = state_.attach request connection Time.monotonic-us
+      client.attachment = state_.attach request connection Time.monotonic-us
     if failure:
       refusal := refusal_ request failure
       // The client might be gone. The first failure is the interesting one.
@@ -262,27 +281,22 @@ class Broker:
 
     // The session has a copy.
     request.last-will = null
-    session := attachment.session
-    generation := attachment.generation
-    graceful := false
-    writer/Task? := null
-    writer-failure/any := null
-    defer: critical-do:
-      if writer: writer.cancel
-      retry-out-of-memory_: connection.close
-      failure = retry-out-of-memory_:
-        state_.detach session generation Time.monotonic-us --graceful=(graceful or tasks_.stopping)
-      if writer-failure is StorageError: failure = writer-failure
-      if failure is StorageError: retry-out-of-memory_: stop_ --reason=failure
+    session := client.attachment.session
+    generation := client.attachment.generation
 
-    connection.write (connack_ request attachment connection)
+    connection.write (connack_ request client.attachment connection)
     // Not before CONNACK, which must be the first packet.
     defer: | is-exception exception |
       if is-exception: farewell_ request connection exception.value
-    writer = task --background::
-      writer-failure = catch:
-        write-deliveries_ session generation connection
-        farewell_ request connection (ConnectionError "REPLACED_CONNECTION" null)
+    client.writer = task --background::
+      is-done := false
+      retry-out-of-memory_:
+        // Not again after a failure, since the packet might have been written partially.
+        if not is-done:
+          is-done = true
+          client.writer-failure = catch:
+            write-deliveries_ session generation connection
+            farewell_ request connection (ConnectionError "REPLACED_CONNECTION" null)
       retry-out-of-memory_: connection.close
     timeout := request.keep-alive.is-zero ? limits_.idle-timeout : request.keep-alive * 1.5
     while true:
@@ -293,7 +307,7 @@ class Broker:
         // Any other reason code of an MQTT 5 client asks for its will to be published.
         expiry := packet.properties ? packet.properties[Properties.SESSION-EXPIRY] : null
         if expiry: state_.set-expiry session generation expiry
-        graceful = (packet as DisconnectPacket).reason-code == 0
+        client.is-graceful = (packet as DisconnectPacket).reason-code == 0
         return
       answer := handle-packet_ packet request session generation connection
       if answer: connection.write answer
@@ -329,6 +343,17 @@ class Broker:
       return state_.ack session generation (packet as PublishResponsePacket)
     if packet is PingReqPacket: return PingRespPacket
     throw (ProtocolError "unexpected client packet")
+
+/** The state of the task that serves a client. */
+class ServedClient_:
+  connection/PacketConnection_
+  is-started/bool := false
+  attachment/Attachment_? := null
+  /** Whether the client disconnected on its own, and doesn't want its will to be published. */
+  is-graceful/bool := false
+  writer/Task? := null
+  writer-failure/any := null
+  constructor .connection:
 
 class NotAuthorizedError_ extends MqttError:
   constructor:

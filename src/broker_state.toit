@@ -251,14 +251,15 @@ monitor BrokerState_:
   finish-will_ session/BrokerSession_ now/int --publish/bool:
     will := session.will
     if not will: return
+    if publish:
+      failure := catch: route_ will null now --publisher=session
+      if failure:
+        if failure is not CapacityError and not is-memory-error_ failure: throw failure
+        // A disconnected publisher cannot retry its will. This loss is observable.
+        dropped-wills++
+    // Last, so that this function can be called again if it is interrupted.
+    pool_.release will.key
     session.will = null
-    defer: pool_.release will.key
-    if not publish: return
-    failure := catch: route_ will null now --publisher=session
-    if failure:
-      if failure is not CapacityError: throw failure
-      // A disconnected publisher cannot retry its will. This loss is observable.
-      dropped-wills++
 
   publish packet/PublishPacket now/int:
     publish_ packet now --publisher=null

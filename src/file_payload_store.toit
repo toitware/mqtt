@@ -78,8 +78,11 @@ class CachedPayloadStore implements PayloadStore:
     cached/ByteArray? := cache_.get key
     if cached:
       cache_.remove key
-      cache_[key] = cached
-      return ByteArray.from cached
+      cached-bytes -= cached.size
+      catch --unwind=(: not is-memory-error_ it):
+        cache_[key] = cached
+        cached-bytes += cached.size
+      return cached
     bytes := backing_.get key
     try-cache_ key bytes
     return bytes

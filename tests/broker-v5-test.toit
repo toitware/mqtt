@@ -713,6 +713,37 @@ invalid-packets-of-clients:
     peer = request listener "x" --properties={Properties.MAXIMUM-PACKET-SIZE: 5}
     expect-null peer.receive
 
+/** A store that needs time to remove a payload, and sometimes doesn't have enough memory. */
+class SlowStore extends MemoryPayloadStore:
+  failures := 0
+  delay := Duration.ZERO
+  remove key/int -> none:
+    if failures > 0:
+      failures--
+      throw "OUT_OF_MEMORY"
+    sleep delay
+    super key
+
+interrupted-removal-leaks-nothing:
+  store := SlowStore
+  broker := Broker MemoryListener --store=store
+  broker.start
+  defer:
+    broker.close
+    broker.wait-closed
+  broker.publish "a" #[1] --retain
+  store.failures = 3
+  broker.publish "a" #[] --retain
+  expect-equals 0 broker.stats["payload-bytes"]
+  // The deadline of the application doesn't interrupt the store.
+  broker.publish "a" #[1] --retain
+  store.delay = Duration --ms=20
+  catch: with-timeout --ms=5: broker.publish "a" #[2, 3] --retain
+  store.delay = Duration.ZERO
+  broker.publish "a" #[] --retain
+  expect-equals 0 broker.stats["payload-bytes"]
+  expect-null broker.stats["failure"]
+
 main:
   with-timeout --ms=50_000:
     connack-has-the-limits
@@ -746,3 +777,4 @@ main:
     sent-messages-do-not-expire
     wills-follow-the-rules
     invalid-packets-of-clients
+    interrupted-removal-leaks-nothing

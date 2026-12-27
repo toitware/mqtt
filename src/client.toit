@@ -483,9 +483,9 @@ class Client:
         operation.in-flight = true
         in-flight_++
     if failure:
+      state_.complete operation --failure=failure
       if operation.registered: pending_.remove packet.packet-id
       if packet is SubscribePacket: forget-subscription_ (packet as SubscribePacket)
-      state_.complete operation --failure=failure
       if operation.internal: throw failure
 
   static is-rejected_ failure/any -> bool:
@@ -610,9 +610,10 @@ class Client:
       if not codes.is-empty and is-failure_ codes.first:
         failure = rejection_ "UNSUBSCRIPTION_REJECTED" --code=codes.first --acknowledgment=packet
             --topic=(sent as UnsubscribePacket).topics.first
+    // First, so that the client sends the operation again if there isn't enough memory.
+    state_.complete operation --value=result --failure=failure
     if operation.in-flight: in-flight_--
     pending_.remove packet.packet-id
-    state_.complete operation --value=result --failure=failure
     if failure and operation.internal: throw failure
     return false
 

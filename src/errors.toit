@@ -44,7 +44,10 @@ Running out of memory is often temporary. For example, a TLS handshake needs a l
 is-memory-error_ failure/any -> bool:
   return failure == "ALLOCATION_FAILED" or failure == "OUT_OF_MEMORY" or failure == "MALLOC_FAILED"
 
-MAX-MEMORY-ATTEMPTS_ ::= 200
+/** How long $retry-out-of-memory_ waits for memory. */
+MAX-MEMORY-WAIT_ ::= Duration --s=5
+/** The number of times that $retry-out-of-memory_ tolerates that it can't even wait. */
+MAX-MEMORY-ATTEMPTS_ ::= 10_000
 
 /**
 Calls the $block, and calls it again if there isn't enough memory.
@@ -53,11 +56,26 @@ Waits in between, so that other tasks can release memory. Gives up after a few s
 Returns the exception of the last call, or null.
 
 Use this for everything that must not be skipped, like closing a connection, or
-  telling the owner of a task that it ended.
+  telling the owner of a task that it ended. The block must tolerate that an earlier call was
+  interrupted.
 */
 retry-out-of-memory_ [block] -> any:
+  end/int? := null
   attempts := 0
   while true:
-    failure := catch: block.call
-    if not is-memory-error_ failure or attempts++ >= MAX-MEMORY-ATTEMPTS_: return failure
-    if (catch: critical-do --no-respect-deadline: sleep --ms=10): catch: yield
+    try:
+      failure := catch: block.call
+      if not is-memory-error_ failure: return failure
+      now := Time.monotonic-us
+      if not end: end = now + MAX-MEMORY-WAIT_.in-us
+      if now >= end: return failure
+      critical-do --no-respect-deadline: sleep --ms=10
+    finally: | is-exception exception |
+      // Without memory for a larger stack, even 'catch' throws.
+      if is-exception and is-memory-error_ exception.value and attempts++ < MAX-MEMORY-ATTEMPTS_:
+        // Even 'yield' can fail, because it handles messages first. Without switching to other tasks,
+        // they could never release any memory.
+        self := Task_.current
+        next := self.next-running_
+        if not identical self next: task-transfer-to_ next false
+        continue
