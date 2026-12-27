@@ -38,6 +38,10 @@ messages that only this task can take.
 
 A packet can have at most 8 KB by default. Use `--max-packet-size` for larger ones.
 
+To use MQTT 5, import `mqtt.v5` instead of `mqtt`, and `mqtt.v5-broker` instead of
+`mqtt.broker`. The same program then works as before: without a `--session-expiry`, a
+session is kept forever, or ends with the connection if it is clean.
+
 A terminal error is persistent. Multiple callers can observe the same error object;
 no caller consumes it. Cleanup and waiter completion never depend on a user error
 callback. A callback you invoke while consuming `receive` is your task's exception;

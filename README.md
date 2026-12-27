@@ -1,6 +1,6 @@
 # mqtt
 
-An MQTT 3.1.1 client and bounded embedded broker for Toit, supporting QoS 0 and 1.
+An MQTT 3.1.1 and MQTT 5 client and bounded embedded broker for Toit, supporting QoS 0 and 1.
 Requires Toit v2.0.1-pre.123 or newer, for `defer`. This is a breaking API redesign;
 see [migration](docs/migration.md).
 
@@ -71,6 +71,43 @@ For TLS use `TcpConnector --secure --port=8883`, supplying root certificates and
 when needed, a server name or client certificate. A custom `Connector` returns a
 fresh `Link` on every attempt. Links never reopen and must unblock I/O on close.
 
+## MQTT 5
+
+The `mqtt.v5` library has the same classes for MQTT 5. To switch, change the import:
+
+```toit
+import mqtt.v5 as mqtt
+
+main:
+  client := mqtt.Client --connector=(mqtt.TcpConnector --host="localhost")
+      --options=(mqtt.SessionOptions --client-id="sensor" --clean-session
+          --session-expiry=(Duration --m=10))
+  client.start
+  defer:
+    client.close
+    client.wait-closed
+  properties := mqtt.Properties --content-type="text/plain" --expiry=(Duration --m=1)
+  (client.publish "sensor/temperature" "21.5" --properties=properties).wait
+```
+
+Programs that only import `mqtt` don't contain any code for MQTT 5. A test checks that.
+
+In addition to MQTT 3.1.1, the client supports:
+
+- `Properties` of messages and wills: content type, expiry, response topic, correlation
+  data, user properties, and whether the payload is text.
+- Reasons for failures. Rejected operations and connections have a `ReasonError` with a
+  `ReasonCode`. The client connects again if the reason is temporary. It doesn't if
+  another client took over its session.
+- `--session-expiry`. A client with a clean session and an expiry starts with a new session,
+  but keeps it when it has to reconnect.
+- The subscription options `--no-receive-own`, `--retain-as-published`,
+  `--retain-handling`, and `--id`.
+- Flow control in both directions, and packet size limits. An operation that the broker
+  doesn't support fails, without closing the connection.
+
+QoS 2, topic aliases, and AUTH packets are not supported.
+
 ## Embedded broker
 
 ```toit
@@ -97,6 +134,12 @@ per-connection handshake/write/idle timeouts, and session expiry. Invalid and sl
 clients are isolated. Storage failure terminates the broker lifetime. `stats`
 reports resource usage, client failures, and wills dropped because capacity was
 exhausted.
+
+The broker in `mqtt.v5-broker` accepts MQTT 5 and MQTT 3.1.1 clients at the same time, and
+they can exchange messages. It has the same constructor. The one in `mqtt.broker` only
+accepts MQTT 3.1.1, and is smaller. The broker for MQTT 5 doesn't support shared
+subscriptions, QoS 2, topic aliases, and AUTH packets, and tells its clients so. The
+properties of messages use the budget for payloads.
 
 See [storage and memory budgets](docs/storage.md) for the RAM cache and file spill
 store, including the filesystem interface for SD storage. Payload spill survives

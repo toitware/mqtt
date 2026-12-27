@@ -25,7 +25,10 @@ Each named function describes a behavior. Files group behaviors by boundary:
   wills, connection/subscription limits, connection replacement.
 - `file-store-test`: real files, cache eviction, corruption, failed writes, quotas,
   and background storage failure terminating the broker lifetime.
-- `interop.toit`: the client against Mosquitto and Mosquitto clients against the broker.
+- `wire-v5-test`, `client-v5-test`, `broker-v5-test`: the same boundaries for MQTT 5. The
+  expected bytes in `wire-v5-test` are written by hand, following the specification.
+- `tree-shaking.toit`: programs for MQTT 3.1.1 don't contain code for MQTT 5.
+- `interop.toit`: the clients against Mosquitto and Mosquitto clients against the brokers.
 
 Pure keepalive tests advance timestamps. One client test exercises the real ping
 deadline through the scheduler; it waits for packets/results and does not sleep. The
