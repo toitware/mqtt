@@ -31,6 +31,13 @@ class BrokerLimits:
   session-expiry/Duration
   handshake-timeout/Duration
   write-timeout/Duration
+  /**
+  The longest time without any packet of a client.
+
+  If one and a half keep-alive intervals of the client are shorter, then these are the limit.
+    Clients that use MQTT 5 learn how often they have to send something. All others need a
+    keep-alive that is shorter than this time.
+  */
   idle-timeout/Duration
   constructor --.connections=4 --.sessions=8 --.subscriptions=16
       --.filter-bytes=2048 --.queued-per-session=16
@@ -40,7 +47,7 @@ class BrokerLimits:
       --.session-expiry=(Duration --h=1)
       --.handshake-timeout=(Duration --s=5)
       --.write-timeout=(Duration --s=5)
-      --.idle-timeout=(Duration --s=300):
+      --.idle-timeout=(Duration --m=10):
     [connections, sessions, subscriptions, filter-bytes, queued-per-session,
       unreleased-per-session,
       deliveries, retained, payload-bytes, packet-bytes, topic-bytes, client-id-bytes].do:
@@ -502,6 +509,8 @@ monitor BrokerState_:
     delivery-count_--
 
   discard_ session/BrokerSession_:
+    // If there isn't enough memory for the rest, then $expire_ or the next connection finish it.
+    session.expiry-us = 0
     if shared_: session.subscriptions.do --keys: shared_.remove session it
     session.deliveries.copy.do: | delivery/Delivery_ |
       // The session must go away, even if there isn't enough memory to save its messages.

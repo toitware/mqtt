@@ -72,8 +72,8 @@ class Broker extends v3.Broker:
     max-topic-aliases_ = max-topic-aliases
     authentication_ = authentication
     super listener --limits=limits --store=store --authenticate=authenticate
-        --wire=(NegotiatingWire_ --max-packet-size=limits.packet-bytes)
-        --shared=SharedSubscriptions
+        --wire_=(NegotiatingWire_ --max-packet-size=limits.packet-bytes)
+        --shared_=SharedSubscriptions
 
   /** See $super. */
   start -> none:
@@ -150,10 +150,17 @@ class Broker extends v3.Broker:
           Properties.ASSIGNED-CLIENT-ID: request.client-id == "" ? session.id : null,
           Properties.RECEIVE-MAXIMUM: min 0xffff limits_.unreleased-per-session,
           Properties.MAXIMUM-PACKET-SIZE: limits_.packet-bytes,
+          Properties.SERVER-KEEP-ALIVE: server-keep-alive_ request,
           Properties.TOPIC-ALIAS-MAXIMUM: max-topic-aliases_ == 0 ? null : max-topic-aliases_,
           Properties.AUTHENTICATION-METHOD: authentication and authentication.method,
           Properties.AUTHENTICATION-DATA: authentication and authentication.result,
         }
+
+  /** The keep-alive for a client that asked for a longer one than the broker allows. */
+  server-keep-alive_ request/ConnectPacket -> int?:
+    // The broker waits for one and a half intervals.
+    limit := min 0xffff (max 1 (limits_.idle-timeout * 2 / 3).in-s)
+    return 1 <= request.keep-alive.in-s <= limit ? null : limit
 
   refusal_ request/ConnectPacket? failure/any -> ConnAckPacket?:
     // There is no request if it was invalid. Only MQTT 5 has violations with their own code. An

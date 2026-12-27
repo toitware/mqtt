@@ -183,7 +183,7 @@ class Client extends v3.Client:
         --max-incoming-bytes=max-incoming-bytes
         --max-subscriptions=max-subscriptions
         --io-timeout=io-timeout
-        --wire=(WireV5 --max-packet-size=max-packet-size)
+        --wire_=(WireV5 --max-packet-size=max-packet-size)
 
   /** The identifier of the client. If it was empty, then the one that the broker chose. */
   client-id -> string: return client-id_

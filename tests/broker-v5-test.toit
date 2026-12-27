@@ -4,10 +4,13 @@
 
 import expect show *
 import mqtt.broker as v3
+import mqtt.broker-state show BrokerState_
 import mqtt.last-will show LastWill
 import mqtt.packets show *
+import mqtt.link show PacketConnection_
 import mqtt.properties show *
 import mqtt.reason show *
+import mqtt.shared-subscriptions show SharedSubscriptions
 import mqtt.topic-qos show *
 import mqtt.v5-broker show *
 import mqtt.wire show Wire
@@ -80,6 +83,17 @@ connack-has-the-limits:
     expect-null properties[Properties.AUTHENTICATION-METHOD]
     expect-equals 4096 properties[Properties.MAXIMUM-PACKET-SIZE]
     expect-not-null properties[Properties.ASSIGNED-CLIENT-ID]
+
+// A client must not be able to keep its connection longer than the broker wants.
+idle-timeout-limits-the-keep-alive:
+  with-broker --limits=(BrokerLimits --idle-timeout=(Duration --s=3)): | listener _ |
+    [[0, 2], [1, null], [2, null], [3, 2], [0xffff, 2]].do: | entry/List |
+      peer := request listener "x" --keep-alive=(Duration --s=entry[0])
+      expect-equals entry[1] (peer.receive as ConnAckPacket).properties[Properties.SERVER-KEEP-ALIVE]
+  with-broker --limits=(BrokerLimits --idle-timeout=(Duration --ms=50)): | listener _ |
+    peer := request listener "x" --keep-alive=(Duration --s=0xffff)
+    expect peer.receive is ConnAckPacket
+    expect-equals ReasonCode.KEEP-ALIVE-TIMEOUT (peer.receive as DisconnectPacket).reason-code
 
 versions-exchange-messages:
   with-broker: | listener broker/Broker |
@@ -744,9 +758,39 @@ interrupted-removal-leaks-nothing:
   expect-equals 0 broker.stats["payload-bytes"]
   expect-null broker.stats["failure"]
 
+/** Runs out of memory after leaving a group. */
+class FailingShares extends SharedSubscriptions:
+  failures := 0
+  remove session filter/string -> none:
+    super session filter
+    if failures-- > 0: throw "OUT_OF_MEMORY"
+
+// The session must not continue without its shared subscription.
+interrupted-end-of-session-is-finished-later:
+  shares := FailingShares
+  state := BrokerState_ BrokerLimits MemoryPayloadStore shares
+  connection := PacketConnection_ (MemoryLink Pipe Pipe) (WireV5 --max-packet-size=1000)
+      --write-timeout=(Duration --s=1)
+  request := : | clean/bool |
+    ConnectPacket "x" --clean-session=clean --username=null --password=null
+        --keep-alive=Duration.ZERO
+        --last-will=null
+        --properties=(Properties.from-map {Properties.SESSION-EXPIRY: 100})
+  filter := TopicQos "\$share/group/a"
+  attached := state.attach (request.call false) connection 0
+  state.subscribe attached.session attached.generation
+      SubscribePacket [filter] --packet-id=1 --properties=Properties
+      0
+  shares.failures = 1
+  expect-equals "OUT_OF_MEMORY" (catch: state.attach (request.call true) connection 1)
+  attached = state.attach (request.call false) connection 2
+  expect-not attached.resumed
+  expect attached.session.subscriptions.is-empty
+
 main:
   with-timeout --ms=50_000:
     connack-has-the-limits
+    idle-timeout-limits-the-keep-alive
     versions-exchange-messages
     properties-use-the-payload-budget
     subscription-options
@@ -778,3 +822,4 @@ main:
     wills-follow-the-rules
     invalid-packets-of-clients
     interrupted-removal-leaks-nothing
+    interrupted-end-of-session-is-finished-later

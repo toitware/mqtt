@@ -80,18 +80,18 @@ class Broker:
   A client gets the session, and thus the messages, of its $ConnectPacket.client-id. If the
     clients don't trust each other, then the lambda must also check that the username is allowed
     to use this identifier. All clients can publish and subscribe to all topics.
-  The $wire and the $shared subscriptions are for brokers of other protocol versions.
+  The $wire_ and the $shared_ subscriptions are for brokers of other protocol versions.
   */
   constructor listener/Listener --limits/BrokerLimits=BrokerLimits
       --store/PayloadStore=MemoryPayloadStore
       --authenticate/Lambda?=null
-      --wire/Wire?=null
-      --shared/SharedSubscriptions?=null:
+      --wire_/Wire?=null
+      --shared_/SharedSubscriptions?=null:
     listener_ = listener
     limits_ = limits
-    state_ = BrokerState_ limits store shared
+    state_ = BrokerState_ limits store shared_
     tasks_ = BrokerTasks_ limits.connections
-    wire_ = wire or (Wire --max-packet-size=limits.packet-bytes)
+    this.wire_ = wire_ or (Wire --max-packet-size=limits.packet-bytes)
     authenticate_ = authenticate
 
   /** Starts accepting clients. Observe its lifetime with wait-closed. */
@@ -298,7 +298,8 @@ class Broker:
             write-deliveries_ session generation connection
             farewell_ request connection (ConnectionError "REPLACED_CONNECTION" null)
       retry-out-of-memory_: connection.close
-    timeout := request.keep-alive.is-zero ? limits_.idle-timeout : request.keep-alive * 1.5
+    timeout := request.keep-alive * 1.5
+    if timeout.is-zero or timeout > limits_.idle-timeout: timeout = limits_.idle-timeout
     while true:
       packet/Packet? := null
       with-timeout timeout: packet = connection.read

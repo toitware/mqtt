@@ -83,7 +83,7 @@ class Client:
   By default, the byte limits are 8 KB, but always large enough for the largest packet. If
     $max-incoming-bytes is smaller than a message, then this message ends the client, too.
 
-  The $wire is for the clients of other protocol versions.
+  The $wire_ is for the clients of other protocol versions.
   */
   constructor --connector/Connector --options/SessionOptions
       --retry/RetryPolicy=RetryPolicy
@@ -93,7 +93,7 @@ class Client:
       --max-incoming-bytes/int=(max 8_192 max-packet-size)
       --max-subscriptions/int=64
       --io-timeout/Duration=(Duration --s=10)
-      --wire/Wire?=null:
+      --wire_/Wire?=null:
     if options.max-pending > 65_000 or max-subscriptions < 1 or max-subscriptions > 256 or io-timeout.in-us <= 0:
       throw "INVALID_ARGUMENT"
     if options.keep-alive.in-us < 0 or options.keep-alive.in-s > 0xffff:
@@ -103,12 +103,12 @@ class Client:
     connector_ = connector
     options_ = options
     retry_ = retry
-    wire_ = wire or (Wire --max-packet-size=max-packet-size)
+    this.wire_ = wire_ or (Wire --max-packet-size=max-packet-size)
     state_ = ClientState_ options.max-pending max-pending-bytes max-incoming max-incoming-bytes
     timeout_ = io-timeout
     max-subscriptions_ = max-subscriptions
     // Reject invalid CONNECT options before starting any background work.
-    wire_.encode connect-packet_
+    this.wire_.encode connect-packet_
 
   /** The current lifecycle state: created, connecting, online, reconnecting, closing, closed, or failed. */
   connection-state -> string:
