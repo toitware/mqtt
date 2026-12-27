@@ -40,12 +40,34 @@ class Client:
   connection_/PacketConnection_? := null
   connected-since_/int? := null
 
+  /**
+  Constructs a client. Nothing happens before the call to $start.
+
+  The defaults of the memory limits are meant for an ESP32, which has about 100 KB of free
+    memory, and needs up to 40 KB of that for TLS. A client with full queues then uses about
+    25 KB, or up to 50 KB if the messages are almost as large as the largest packet.
+    Increase the limits for larger messages, or if there is more memory.
+
+  The $max-packet-size is the limit for a whole packet, in both directions. Receiving a
+    larger packet ends the client with a $CapacityError.
+
+  The $max-pending-bytes limit all operations that aren't completed yet. When they are
+    exhausted, then $publish, $subscribe, and $unsubscribe wait. The number of operations
+    is limited by $SessionOptions.max-pending.
+
+  The inbox holds at most $max-incoming messages with together $max-incoming-bytes bytes
+    (topics and payloads). When it is full, then the client stops reading; see $receive.
+    One more message, which has been read already, is waiting for room.
+
+  By default, the byte limits are 8 KB, but always large enough for the largest packet. If
+    $max-incoming-bytes is smaller than a message, then this message ends the client, too.
+  */
   constructor --connector/Connector --options/SessionOptions
       --retry/RetryPolicy=RetryPolicy
-      --max-packet-size/int=16_384
-      --max-pending-bytes/int=65_536
+      --max-packet-size/int=8_192
+      --max-pending-bytes/int=(max 8_192 max-packet-size)
       --max-incoming/int=16
-      --max-incoming-bytes/int=65_536
+      --max-incoming-bytes/int=(max 8_192 max-packet-size)
       --max-subscriptions/int=64
       --io-timeout/Duration=(Duration --s=10):
     if options.max-pending > 65_000 or max-subscriptions < 1 or max-subscriptions > 256 or io-timeout.in-us <= 0:

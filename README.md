@@ -48,6 +48,11 @@ the unread messages. A task that waits for such an acknowledgment instead of cal
 no message from a full inbox for a whole keep-alive interval, then the client connects
 again. If that doesn't help either, then it fails with a `CapacityError`.
 
+By default, a packet has at most 8 KB. The pending operations and the inbox are limited
+to 8 KB each. This leaves enough memory for TLS on an ESP32. `--max-packet-size` increases
+all three; `--max-pending-bytes`, `--max-incoming-bytes`, and `--max-incoming` set the
+limits of the queues.
+
 `connection-state` and `last-connection-error` expose recovery diagnostics without
 consuming failures or running callbacks. Transient connection failures retry with capped exponential delays. A stable
 connection resets the delay history. Protocol errors and authentication refusal

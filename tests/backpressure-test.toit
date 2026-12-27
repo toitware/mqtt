@@ -333,6 +333,37 @@ stuck-consumer-gets-an-error:
   expect-equals #[2] client.receive.payload
   expect-identical failure (catch: client.receive)
 
+default-limits-fit-together:
+  options := mqtt.SessionOptions --client-id="test" --keep-alive=Duration.ZERO
+  // By default, a single number is enough to allow larger messages.
+  [null, 12_000].do: | max-packet-size/int? |
+    peer := Peer
+    connector := ScriptConnector
+    connector.links.add peer.client-link
+    client/mqtt.Client := max-packet-size
+        ? mqtt.Client --connector=connector --options=options --max-packet-size=max-packet-size
+        : mqtt.Client --connector=connector --options=options
+    client.start
+    peer.accept
+    client.wait-connected
+    limit := max-packet-size or 8_192
+    // The client reserves 10 bytes for the header, the topic, and the packet ID.
+    largest := ByteArray limit - 10
+    receipt := client.publish "x" largest
+    // The queue is full now.
+    expect-throw DEADLINE-EXCEEDED-ERROR: with-timeout --ms=20: client.publish "x" #[1]
+    peer.send (PubAckPacket --packet-id=(peer.receive as PublishPacket).packet-id)
+    receipt.wait
+    2.repeat: peer.send (PublishPacket "x" largest --qos=1 --retain=false --packet-id=it + 1)
+    expect-ack peer 1
+    // The second message waits, and is received nevertheless.
+    2.repeat: expect-equals largest client.receive.payload
+    expect-ack peer 2
+    failure := catch: client.publish "x" (ByteArray limit)
+    expect failure is mqtt.CapacityError
+    client.close --force
+    client.wait-closed
+
 main:
   with-timeout --ms=15_000:
     burst-of-retained-messages
@@ -347,5 +378,6 @@ main:
     lost-connection-wakes-the-paused-reader
     end-of-connection-behind-unread-messages
     several-consumers
+    default-limits-fit-together
     slow-consumer-keeps-the-connection
     stuck-consumer-gets-an-error

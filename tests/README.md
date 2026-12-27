@@ -20,7 +20,7 @@ Each named function describes a behavior. Files group behaviors by boundary:
 - `client-failures-test`: ACK during writes, uncertain writes, backoff cancellation,
   exhaustion, authentication, delayed acknowledgments, missing PINGRESP.
 - `backpressure-test`: slow, stuck, canceled, and several consumers, bounded inboxes,
-  closing and losing the connection while the reader is paused.
+  closing and losing the connection while the reader is paused, default limits.
 - `broker-test`: offline capacity, retained ownership, malformed clients, expiry,
   wills, connection/subscription limits, connection replacement.
 - `file-store-test`: real files, cache eviction, corruption, failed writes, quotas,
