@@ -21,7 +21,9 @@ class Message:
     duplicate = packet.duplicate
 
 class Operation_:
-  packet/Packet := ?
+  packet/Packet
+  /** Whether the packet was given an identifier, and might have been written. */
+  registered/bool := false
   receipt/Completion_ := Completion_
   bytes/int
   internal/bool
@@ -31,28 +33,54 @@ class PacketEvent_:
   generation/int
   packet/Packet?
   failure/any
-  bytes/int
   constructor .generation .packet --.failure=null:
-    bytes = packet ? packet.payload.size + packet.variable-header.size + 5 : 0
+
+  is-message -> bool: return packet is PublishPacket
+
+  /** The number of bytes that are charged to the inbox. */
+  bytes -> int:
+    return is-message ? (packet as PublishPacket).content-size : 0
 
 /**
 The admission and notification boundary. No network or user callback runs here.
 
 Accepted operations remain charged until completion, including while disconnected.
   All blocking predicates include terminal/closing state.
+
+Incoming messages are charged to the inbox when the reader hands them over, and stay
+  charged until the application takes them. If the inbox is full, then the reader waits
+  with one message in its hands, and doesn't read from the connection. All other packets
+  are for the owner, which never waits for the application. They only need a small queue,
+  and a full inbox doesn't delay those that arrived before the reader had to wait.
 */
 monitor ClientState_:
+  static MAX-CONTROL-EVENTS_ ::= 16
+
   max-operations_/int
   max-bytes_/int
   max-incoming_/int
   max-incoming-bytes_/int
-  events_/Deque := Deque
-  event-count_/int := 0
-  event-bytes_/int := 0
+  /** Accepted operations that the owner hasn't taken yet. */
+  operations_/Deque := Deque
+  /** The $PacketEvent_ objects that the owner hasn't taken yet. */
+  packets_/Deque := Deque
+  /** Whether it's the turn of $operations_. Neither kind of event can starve the other. */
+  prefer-operation_/bool := false
+  control-events_/int := 0
   active_/List := []
   bytes_/int := 0
+  /** The inbox: a $PublishPacket for each complete message. */
   incoming_/Deque := Deque
+  /** The number of messages in $incoming_ and in $packets_. */
+  incoming-count_/int := 0
+  /** The size of the messages in $incoming_ and in $packets_. */
   incoming-bytes_/int := 0
+  generation_/int := 0
+  /** Whether the reader waits for the application. */
+  paused/bool := false
+  /** When the reader last received a packet, or the application made room for a paused reader. */
+  last-progress/int := 0
+  stalled_/bool := false
   stopping/bool := false
   terminal_/bool := false
   failure_/any := null
@@ -72,29 +100,83 @@ monitor ClientState_:
     operation/Operation_ := create.call
     active_.add operation
     bytes_ += bytes
-    events_.add operation
+    operations_.add operation
     return operation.receipt
 
-  received event/PacketEvent_:
-    if event.bytes > max-incoming-bytes_:
-      event = PacketEvent_ event.generation null --failure=(CapacityError "incoming packet bytes")
-    await: stopping or (event-count_ < max-incoming_ and event-bytes_ + event.bytes <= max-incoming-bytes_)
-    if stopping: return
-    events_.add event
-    event-count_++
-    event-bytes_ += event.bytes
+  /** Accepts the packets of a new connection. Returns its generation. */
+  connect -> int:
+    last-progress = Time.monotonic-us
+    return ++generation_
 
-  next --deadline/int?=null -> any:
-    if deadline == null:
-      await: stopping or not events_.is-empty
+  /**
+  Ends the current connection, and wakes its reader.
+
+  Drops the packets that weren't handled yet. The broker didn't get an acknowledgment
+    for them, and sends them again.
+  */
+  disconnect:
+    generation_++
+    online_ = false
+    paused = false
+    control-events_ = 0
+    while not packets_.is-empty: release_ packets_.remove-first
+
+  /**
+  Hands a packet of the reader to the owner.
+
+  Waits while there isn't enough room. Drops the event if its connection has ended.
+  */
+  received event/PacketEvent_:
+    if event.generation != generation_: return
+    last-progress = Time.monotonic-us
+    if event.bytes > max-incoming-bytes_:
+      // Waiting would not help.
+      event = PacketEvent_ event.generation null --failure=(CapacityError "incoming message bytes")
+    if event.is-message and not has-room_ event: paused = true
+    await: stopping or event.generation != generation_ or has-room_ event
+    if stopping or event.generation != generation_: return
+    paused = false
+    packets_.add event
+    if event.is-message:
+      incoming-count_++
+      incoming-bytes_ += event.bytes
     else:
-      try-await --deadline=deadline: stopping or not events_.is-empty
-    if stopping or events_.is-empty: return null
-    event := events_.remove-first
-    if event is PacketEvent_:
-      event-count_--
-      event-bytes_ -= (event as PacketEvent_).bytes
+      control-events_++
+
+  has-room_ event/PacketEvent_ -> bool:
+    if not event.is-message: return control-events_ < MAX-CONTROL-EVENTS_
+    return incoming-count_ < max-incoming_ and incoming-bytes_ + event.bytes <= max-incoming-bytes_
+
+  release_ event/PacketEvent_:
+    if event.is-message:
+      incoming-count_--
+      incoming-bytes_ -= event.bytes
+
+  /**
+  Returns the next event for the owner: an $Operation_ or a $PacketEvent_.
+
+  If $packets-only is true, then the owner already has an operation that it can't send yet.
+
+  Returns null at the $deadline, and when the client is stopping.
+  A message is in the inbox when this method returns.
+  */
+  next --deadline/int?=null --packets-only/bool=false -> any:
+    if deadline == null:
+      await: stopping or has-event_ packets-only
+    else:
+      try-await --deadline=deadline: stopping or has-event_ packets-only
+    if stopping or not has-event_ packets-only: return null
+    if not packets-only and not operations_.is-empty and (prefer-operation_ or packets_.is-empty):
+      prefer-operation_ = false
+      return operations_.remove-first
+    prefer-operation_ = true
+    event/PacketEvent_ := packets_.remove-first
+    if event.is-message: incoming_.add event.packet
+    else: control-events_--
     return event
+
+  has-event_ packets-only/bool -> bool:
+    return not packets_.is-empty or (not packets-only and not operations_.is-empty)
 
   complete operation/Operation_ --value=null --failure=null:
     if not operation.internal and active_.contains operation:
@@ -102,21 +184,27 @@ monitor ClientState_:
       bytes_ -= operation.bytes
     operation.receipt.complete value --failure=failure
 
-  deliver packet/PublishPacket:
-    size := packet.topic.size + packet.payload.size
-    if incoming_.size >= max-incoming_ or incoming-bytes_ + size > max-incoming-bytes_:
-      throw (CapacityError "incoming messages")
-    incoming_.add (Message packet)
-    incoming-bytes_ += size
-
-  receive -> Message?:
+  receive -> PublishPacket?:
     await: terminal_ or not incoming_.is-empty
     if not incoming_.is-empty:
-      message/Message := incoming_.remove-first
-      incoming-bytes_ -= message.topic.size + message.payload.size
+      message/PublishPacket := incoming_.remove-first
+      incoming-count_--
+      incoming-bytes_ -= message.content-size
+      stalled_ = false
+      if paused: last-progress = Time.monotonic-us
       return message
     if failure_: throw failure_
     return null
+
+  /**
+  Remembers that a connection was given up because the application takes no messages.
+
+  Returns whether that already happened since the application last took a message.
+  */
+  record-stall -> bool:
+    result := stalled_
+    stalled_ = true
+    return result
 
   begin-attempt:
     if not stopping: status = "connecting"
@@ -125,9 +213,9 @@ monitor ClientState_:
     last-connection-error = failure
     if not stopping: status = "reconnecting"
 
-  set-online value/bool:
-    online_ = value
-    if value: status = "online"
+  set-online:
+    online_ = true
+    status = "online"
 
   wait-online:
     await: stopping or online_
@@ -141,17 +229,18 @@ monitor ClientState_:
   finish --failure=null:
     if terminal_: return
     stopping = true
-    terminal_ = true
     online_ = false
     failure_ = failure
     status = failure ? "failed" : "closed"
     operation-failure := failure or MqttError "CLIENT_CLOSED"
     active_.do: it.receipt.complete --failure=operation-failure
     active_.clear
-    events_.clear
+    operations_.clear
+    packets_.clear
     bytes_ = 0
-    event-count_ = 0
     lifetime.complete --failure=failure
+    // Last, so that this can be called again if there isn't enough memory.
+    terminal_ = true
 
   check-open_:
     if stopping: throw (failure_ or MqttError "CLIENT_CLOSED")

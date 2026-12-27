@@ -1,7 +1,7 @@
 # mqtt
 
 An MQTT 3.1.1 client and bounded embedded broker for Toit, supporting QoS 0 and 1.
-Requires Toit v2.0.0-alpha.198 or newer. This is a breaking API redesign;
+Requires Toit v2.0.1-pre.123 or newer, for `defer`. This is a breaking API redesign;
 see [migration](docs/migration.md).
 
 ## Client
@@ -13,14 +13,13 @@ main:
   client := mqtt.Client --connector=(mqtt.TcpConnector --host="localhost")
       --options=(mqtt.SessionOptions --client-id="sensor" --clean-session)
   client.start
-  try:
-    with-timeout --ms=30_000:
-      client.wait-connected
-      delivery := client.publish "sensor/temperature" "21.5"
-      delivery.wait
-  finally:
+  defer:
     client.close --force
     client.wait-closed
+  with-timeout --ms=30_000:
+    client.wait-connected
+    delivery := client.publish "sensor/temperature" "21.5"
+    delivery.wait
 ```
 
 `publish`, `subscribe`, and `unsubscribe` return receipts. Admission is bounded by
@@ -35,8 +34,23 @@ client's lifetime: normal close returns, terminal failure throws its stored caus
 All pending operations observe terminal failure too. `receive` drains complete
 accepted messages, then returns null for normal closure or throws on failure.
 It is safe to publish while processing an incoming message; application handlers
-never run on the protocol reader. Keep a foreground task receiving, waiting on
-receipts, or waiting on the lifetime while the client is needed.
+never run on the protocol reader. But don't wait for the receipt of a QoS 1 publish
+or of a subscription in the task that receives; see below. Keep a foreground task
+receiving, waiting on receipts, or waiting on the lifetime while the client is needed.
+
+If the application is slower than the broker, then no message is dropped. When the
+inbox is full, the client stops reading from the connection, and the broker has to
+keep the remaining messages. A QoS 1 message is acknowledged once it is in the inbox.
+While the client isn't reading, it also doesn't see acknowledgments that are behind
+the unread messages. A task that waits for such an acknowledgment instead of calling
+`receive` is stuck. Wait in a different task, or don't wait. If the application takes
+no message from a full inbox for a whole keep-alive interval, then the client connects
+again. If that doesn't help either, then it fails with a `CapacityError`.
+
+By default, a packet has at most 8 KB. The pending operations and the inbox are limited
+to 8 KB each. This leaves enough memory for TLS on an ESP32. `--max-packet-size` increases
+all three; `--max-pending-bytes`, `--max-incoming-bytes`, and `--max-incoming` set the
+limits of the queues.
 
 `connection-state` and `last-connection-error` expose recovery diagnostics without
 consuming failures or running callbacks. Transient connection failures retry with capped exponential delays. A stable
@@ -66,15 +80,14 @@ import mqtt.broker as server
 
 main:
   network := net.open
+  defer: network.close
   broker := server.Broker (mqtt.TcpListener (network.tcp-listen 1883))
       --limits=(server.BrokerLimits --connections=4 --payload-bytes=32_768)
-  try:
-    broker.start
-    broker.wait-closed
-  finally:
+  broker.start
+  defer:
     broker.close
     broker.wait-closed
-    network.close
+  broker.wait-closed
 ```
 
 The broker bounds connections, persistent sessions, subscriptions, queues, retained
