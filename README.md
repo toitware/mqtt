@@ -35,8 +35,18 @@ client's lifetime: normal close returns, terminal failure throws its stored caus
 All pending operations observe terminal failure too. `receive` drains complete
 accepted messages, then returns null for normal closure or throws on failure.
 It is safe to publish while processing an incoming message; application handlers
-never run on the protocol reader. Keep a foreground task receiving, waiting on
-receipts, or waiting on the lifetime while the client is needed.
+never run on the protocol reader. But don't wait for the receipt of a QoS 1 publish
+or of a subscription in the task that receives; see below. Keep a foreground task
+receiving, waiting on receipts, or waiting on the lifetime while the client is needed.
+
+If the application is slower than the broker, then no message is dropped. When the
+inbox is full, the client stops reading from the connection, and the broker has to
+keep the remaining messages. A QoS 1 message is acknowledged once it is in the inbox.
+While the client isn't reading, it also doesn't see acknowledgments that are behind
+the unread messages. A task that waits for such an acknowledgment instead of calling
+`receive` is stuck. Wait in a different task, or don't wait. If the application takes
+no message from a full inbox for a whole keep-alive interval, then the client connects
+again. If that doesn't help either, then it fails with a `CapacityError`.
 
 `connection-state` and `last-connection-error` expose recovery diagnostics without
 consuming failures or running callbacks. Transient connection failures retry with capped exponential delays. A stable
