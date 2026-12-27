@@ -150,8 +150,28 @@ missing-pong-fails-the-connection:
   expect failure is mqtt.ConnectionError
   expect-equals "PING_TIMEOUT" failure.kind
 
+// Packets that we send must not hide that the broker is gone.
+publishing-does-not-hide-a-dead-connection:
+  peer := Peer
+  connector := ScriptConnector
+  connector.links.add peer.client-link
+  client := mqtt.Client --connector=connector --retry=(mqtt.RetryPolicy --attempts=0)
+      --options=(mqtt.SessionOptions --client-id="busy" --keep-alive=(Duration --s=1))
+  client.start
+  peer.accept
+  client.wait-connected
+  // The peer doesn't answer anymore.
+  task --background::
+    catch:
+      while true:
+        client.publish "x" #[1] --qos=0
+        sleep --ms=200
+  failure := catch: with-timeout --ms=3_000: client.wait-closed
+  expect failure is mqtt.ConnectionError
+  expect-equals "PING_TIMEOUT" failure.kind
+
 main:
-  with-timeout --ms=5_000:
+  with-timeout --ms=8_000:
     ack-before-write-returns
     ambiguous-write-is-replayed
     close-interrupts-backoff
@@ -159,3 +179,4 @@ main:
     authentication-is-not-retried
     inbox-overflow-is-observable
     missing-pong-fails-the-connection
+    publishing-does-not-hide-a-dead-connection

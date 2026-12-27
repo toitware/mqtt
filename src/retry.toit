@@ -25,29 +25,43 @@ class RetryPolicy:
     factor := 1 << (min attempt 30)
     return Duration --us=(min maximum-delay.in-us (initial-delay.in-us * factor))
 
-/** Tracks keepalive using timestamps; it performs no I/O and owns no task. */
+/**
+Tracks keepalive using timestamps; it performs no I/O and owns no task.
+
+A ping is due if nothing was written for the interval, so that the broker knows
+  that we are still here, but also if nothing was received, so that we know that
+  the broker is.
+*/
 class KeepAlive_:
   interval_/int
   last-write_/int := ?
+  last-read_/int := ?
   ping-deadline_/int? := null
 
   constructor duration/Duration now/int:
     interval_ = duration.in-us
     last-write_ = now
+    last-read_ = now
+
+  next-ping_ -> int:
+    return (min last-write_ last-read_) + interval_
 
   next-deadline -> int?:
     if interval_ == 0: return null
-    return ping-deadline_ or (last-write_ + interval_)
+    return ping-deadline_ or next-ping_
 
   ping-expired now/int -> bool:
     return ping-deadline_ != null and now >= ping-deadline_
 
   ping-due now/int -> bool:
-    return interval_ != 0 and not ping-deadline_ and now >= last-write_ + interval_
+    return interval_ != 0 and not ping-deadline_ and now >= next-ping_
 
   wrote now/int --ping/bool=false:
     last-write_ = now
     if ping: ping-deadline_ = now + interval_
+
+  read now/int:
+    last-read_ = now
 
   received-pong:
     ping-deadline_ = null

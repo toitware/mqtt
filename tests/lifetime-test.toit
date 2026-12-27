@@ -45,6 +45,19 @@ main:
   expect (keepalive.ping-expired 2_000_000)
   keepalive.received-pong
   expect-not (keepalive.ping-expired 2_000_000)
+
+  // Our own packets don't tell whether the broker is still there.
+  silent := KeepAlive_ (Duration --s=1) 0
+  silent.wrote 900_000
+  expect-equals 1_000_000 silent.next-deadline
+  expect (silent.ping-due 1_000_000)
+  // Packets of the broker don't tell it that we are still here.
+  silent.read 900_000
+  expect-equals 1_900_000 silent.next-deadline
+  silent.read 1_800_000
+  expect-equals 1_900_000 silent.next-deadline
+  expect (silent.ping-due 1_900_000)
+
   expect-null (KeepAlive_ Duration.ZERO 0).next-deadline
 
   retry := RetryPolicy --attempts=3
