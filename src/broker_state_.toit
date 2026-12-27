@@ -363,10 +363,7 @@ monitor BrokerState_:
       defer: pool_.release message.key
       recipients.do: | entry/List |
         add-delivery_ entry[0] entry[1]
-        pool_.retain message.key
-      if keep:
-        retained_[message.topic] = message
-        pool_.retain message.key
+      if keep: with-reference_ message: retained_[message.topic] = message
     if message.retain and not keep: retained_.remove message.topic
     if old: pool_.release old.key
 
@@ -387,8 +384,21 @@ monitor BrokerState_:
   add-delivery_ session/BrokerSession_ delivery/Delivery_:
     if delivery.qos > 0: delivery.id = allocate-id_ session
     if session.deliveries.is-empty: session.progress-at = Time.monotonic-us
-    session.deliveries.add delivery
+    with-reference_ delivery.message: session.deliveries.add delivery
     delivery-count_++
+
+  /**
+  Calls the $block, which stores the $message somewhere, and counts that as a reference.
+
+  Counts first. If there isn't enough memory, then nothing may refer to a payload that is
+    already gone.
+  */
+  with-reference_ message/StoredMessage_ [block] -> none:
+    pool_.retain message.key
+    try:
+      block.call
+    finally: | is-exception _ |
+      if is-exception: pool_.release message.key
 
   subscribe session/BrokerSession_ generation/int packet/SubscribePacket now/int -> List:
     check-current_ session generation
@@ -420,7 +430,6 @@ monitor BrokerState_:
     retained.do: | message/StoredMessage_ |
       add-delivery_ session
           Delivery_ message (min subscription.qos message.qos) --retain --subscription-ids=ids
-      pool_.retain message.key
     session.subscriptions[filter] = subscription
     if subscription.is-shared:
       defer: | is-exception _ |
@@ -561,9 +570,10 @@ monitor BrokerState_:
     throw (CapacityError "packet identifiers")
 
   remove-delivery_ session/BrokerSession_ delivery/Delivery_:
-    if not delivery.is-released: pool_.release delivery.message.key
+    // First, so that the session never has a delivery without a payload.
     session.deliveries.remove delivery
     delivery-count_--
+    if not delivery.is-released: pool_.release delivery.message.key
 
   discard_ session/BrokerSession_:
     // If there isn't enough memory for the rest, then $expire_ or the next connection finish it.
@@ -581,7 +591,6 @@ monitor BrokerState_:
       session.deliveries.size < limits_.queued-per-session
     if not heir: return
     add-delivery_ heir[0] heir[1]
-    pool_.retain delivery.message.key
 
   expire_ now/int:
     sessions_.values.do: | session/BrokerSession_ |

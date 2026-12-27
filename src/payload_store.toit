@@ -82,14 +82,20 @@ class PayloadPool_:
     return result
 
   release key/int:
+    // Nobody else releases this reference later.
+    failure := retry-out-of-memory_: release_ key
+    if failure: throw failure
+
+  /** Must tolerate that an earlier call ran out of memory. */
+  release_ key/int:
     entry := entries_[key]
     if entry[1] > 1:
       entry[1]--
       return
     failure := remove_ key
     if failure: throw (StorageError failure)
-    bytes -= entry[0]
     entries_.remove key
+    bytes -= entry[0]
 
   close:
     failure/any := null
