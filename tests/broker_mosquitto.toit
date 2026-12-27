@@ -9,24 +9,6 @@ import mqtt
 import mqtt.transport as mqtt
 import net
 
-get-mosquitto-version:
-  process := pipe.fork
-      --use-path
-      --create-stdout
-      "mosquitto"  // Program.
-      ["mosquitto", "-h"]  // Args.
-  stdout := process.stdout
-  out-data := #[]
-  task::
-    reader := stdout.in
-    while chunk := reader.read:
-      out-data += chunk
-
-  process.wait
-  out-str := out-data.to-string
-  first-line /string := (out-str.split "\n").first
-  return first-line.trim --left "mosquitto version "
-
 start-mosquitto:
   port /string := pipe.backticks "python" "third_party/ephemeral-port-reserve/ephemeral_port_reserve.py"
   port = port.trim
