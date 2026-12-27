@@ -1,4 +1,4 @@
-sdk: ^2.0.0-alpha.198
+sdk: ^2.0.1-pre.123
 prefixes:
   mqtt: ..
 packages:

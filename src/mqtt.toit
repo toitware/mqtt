@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 import .client
-import .completion
+import .completion_
 import .errors
 import .last-will
 import .link

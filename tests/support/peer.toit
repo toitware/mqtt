@@ -5,7 +5,10 @@
 import io
 import mqtt.link show *
 import mqtt.packets show *
-import mqtt.wire show *
+import mqtt.properties show Properties
+import mqtt.topic-aliases_ show TopicAliases
+import mqtt.wire_ show *
+import mqtt.wire-v5_ show WireV5
 
 /** A scripted byte stream. Tests explicitly choose every broker response. */
 monitor Pipe:
@@ -47,8 +50,9 @@ class Peer:
   client-link/MemoryLink
   link/MemoryLink
   reader_/io.Reader
-  wire_/Wire := Wire
-  constructor --fragmented/bool=false:
+  wire_/Wire
+  constructor --fragmented/bool=false --wire/Wire=Wire:
+    wire_ = wire
     to-client := Pipe
     to-peer := Pipe
     client-link = MemoryLink to-client to-peer --chunk-size=(fragmented ? 1 : 65_536)
@@ -59,10 +63,14 @@ class Peer:
     link.write (wire_.encode packet)
   send-bytes bytes/ByteArray:
     link.write bytes
-  accept --session-present/bool=false:
+  /** Accepts topic aliases from the client or the broker. Requires a $WireV5. */
+  accept-aliases count/int:
+    (wire_ as WireV5).aliases = TopicAliases --max-incoming=count --max-topic-size=1000
+  accept --session-present/bool=false --properties/Properties?=null -> ConnectPacket:
     request := receive
     if request is not ConnectPacket: throw "EXPECTED_CONNECT"
-    send (ConnAckPacket --session-present=session-present)
+    send (ConnAckPacket --session-present=session-present --properties=properties)
+    return request as ConnectPacket
   close:
     link.close
 
