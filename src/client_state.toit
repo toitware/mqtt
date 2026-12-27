@@ -147,7 +147,9 @@ monitor ClientState_:
     last-progress = Time.monotonic-us
     if event.bytes > max-incoming-bytes_:
       // Waiting would not help.
-      event = PacketEvent_ event.generation null --failure=(CapacityError "incoming message bytes")
+      message := event.packet as PublishPacket
+      event = PacketEvent_ event.generation
+          SkippedMessagePacket --qos=message.qos --packet-id=message.packet-id
     if event.is-message and not has-room_ event: paused = true
     await: stopping or event.generation != generation_ or has-room_ event
     if stopping or event.generation != generation_: return

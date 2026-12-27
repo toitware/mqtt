@@ -50,7 +50,8 @@ again. If that doesn't help either, then it fails with a `CapacityError`.
 By default, a packet has at most 8 KB. The pending operations and the inbox are limited
 to 8 KB each. This leaves enough memory for TLS on an ESP32. `--max-packet-size` increases
 all three; `--max-pending-bytes`, `--max-incoming-bytes`, and `--max-incoming` set the
-limits of the queues.
+limits of the queues. The client skips messages that are larger than a limit, and counts them in
+`dropped-messages`. With MQTT 5, the broker already does that for the packet size.
 
 `connection-state` and `last-connection-error` expose recovery diagnostics without
 consuming failures or running callbacks. Transient connection failures retry with capped exponential delays. A stable

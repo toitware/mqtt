@@ -116,6 +116,21 @@ class PublishPacket extends Packet:
       result += " ..."
     return result
 
+/**
+A received message that was too large.
+
+Stands for a $PublishPacket. The receiver has to acknowledge it, because the sender would
+  otherwise send it again.
+*/
+class SkippedMessagePacket extends Packet:
+  qos /int
+
+  constructor --.qos --packet-id/int?:
+    super PublishPacket.TYPE --packet-id=packet-id
+
+  stringify -> string:
+    return "SkippedMessage$(packet-id ? "($packet-id)" : "") qos=$qos"
+
 /** A packet of the handshake that acknowledges a $PublishPacket. */
 abstract class PublishResponsePacket extends Packet:
   /** The MQTT 5 reason code if the receiver doesn't know the packet identifier. */

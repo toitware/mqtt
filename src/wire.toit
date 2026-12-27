@@ -43,7 +43,10 @@ class Wire:
   */
   max-outgoing-size/int := ?
 
-  constructor --.max-packet-size=16_384:
+  /** Whether $read returns a $SkippedMessagePacket for a message that is too large, instead of throwing. */
+  skips-large-messages/bool
+
+  constructor --.max-packet-size=16_384 --.skips-large-messages=false:
     if max-packet-size < 2: throw "INVALID_ARGUMENT"
     max-outgoing-size = max-packet-size
 
@@ -70,8 +73,10 @@ class Wire:
         terminated = true
         break
     if not terminated: throw (ProtocolError "remaining length exceeds four bytes")
-    if size + header-size > max-packet-size: throw (CapacityError "packet bytes")
     kind := first >> 4
+    if size + header-size > max-packet-size:
+      if skips-large-messages and kind == PublishPacket.TYPE: return skip-message_ reader size --flags=(first & 15)
+      throw (CapacityError "packet bytes")
     if expected-kind and kind != expected-kind: throw (ProtocolError "expected packet kind $expected-kind")
     flags := first & 15
     if kind != PublishPacket.TYPE and flags != (fixed-flags_ kind): throw (ProtocolError "reserved flags")
@@ -84,6 +89,20 @@ class Wire:
       validate_ result
     if failure: throw (ProtocolError failure)
     return result
+
+  /** Skips the $size bytes of a message, without keeping them in memory. */
+  skip-message_ reader/io.Reader size/int --flags/int -> SkippedMessagePacket:
+    qos := (flags >> 1) & 3
+    if qos == 3: throw (ProtocolError "invalid QoS")
+    id-size := qos > 0 ? 2 : 0
+    topic-size := size >= 2 ? reader.big-endian.read-uint16 : 0
+    payload-size := size - 2 - topic-size - id-size
+    if payload-size < 0: throw (ProtocolError "truncated message")
+    reader.skip topic-size
+    id := qos > 0 ? reader.big-endian.read-uint16 : null
+    if id == 0: throw (ProtocolError "invalid packet identifier")
+    reader.skip payload-size
+    return SkippedMessagePacket --qos=qos --packet-id=id
 
   /**
   Reads $size bytes into a new byte array.

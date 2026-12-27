@@ -107,8 +107,13 @@ class TcpListener implements Listener:
 
 class LinkReader_ extends io.Reader:
   link_/Link
+  /** The last time that data arrived. */
+  last-read/int := 0
   constructor .link_:
-  read_ -> ByteArray?: return link_.read
+  read_ -> ByteArray?:
+    data := link_.read
+    last-read = Time.monotonic-us
+    return data
 
 class LinkWriter_ extends io.Writer:
   link_/Link
@@ -132,7 +137,7 @@ class PacketConnection_:
   wire/Wire := ?
   /** How the client is authenticated. Only used by the broker for MQTT 5. */
   authentication/any := null
-  reader_/io.Reader
+  reader_/LinkReader_
   writer_/io.Writer
   writing_/monitor.Mutex := monitor.Mutex
   write-timeout_/Duration
@@ -141,6 +146,9 @@ class PacketConnection_:
     write-timeout_ = write-timeout
     reader_ = LinkReader_ link
     writer_ = LinkWriter_ link
+
+  /** The last time that data arrived, even if it wasn't a complete packet. */
+  last-read -> int: return reader_.last-read
 
   /** Reads a packet; see $Wire.read. */
   read --expected-kind/int?=null -> Packet?:

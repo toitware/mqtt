@@ -6,6 +6,7 @@ import expect show *
 import monitor
 import mqtt
 import mqtt.packets show *
+import mqtt.wire show Wire
 import .support.peer
 
 /** Fails the connection attempts after the first $peers. */
@@ -105,7 +106,7 @@ full-inbox-counts-bytes:
   client.wait-closed
 
 // Waiting for room would never end.
-message-larger-than-inbox-fails:
+messages-larger-than-the-inbox-are-dropped:
   peer := Peer
   client := new-client [peer] --max-incoming-bytes=10
   client.start
@@ -113,12 +114,51 @@ message-larger-than-inbox-fails:
   client.wait-connected
   peer.send (message 1)
   peer.send (PublishPacket "x" (ByteArray 10) --qos=1 --retain=false --packet-id=2)
-  failure := catch: client.wait-closed
-  expect failure is mqtt.CapacityError
+  peer.send (message 3)
+  3.repeat: expect-ack peer it + 1
   expect-equals #[1] client.receive.payload
-  expect-identical failure (catch: client.receive)
+  expect-equals #[3] client.receive.payload
+  expect-equals 1 client.dropped-messages
+  client.close --force
+  client.wait-closed
+
+messages-larger-than-a-packet-are-dropped:
+  peer := Peer --wire=(Wire --max-packet-size=100_000)
+  client := new-client [peer]
+  client.start
+  peer.accept
+  client.wait-connected
+  3.repeat: | qos/int |
+    peer.send (PublishPacket "x" (ByteArray 50_000) --qos=qos --retain=false --packet-id=(qos > 0 ? qos : null))
   expect-ack peer 1
-  expect-null peer.receive
+  received := peer.receive as PubRecPacket
+  peer.send (PubRelPacket --packet-id=received.packet-id)
+  expect-equals 2 (peer.receive as PubCompPacket).packet-id
+  peer.send (message 3)
+  expect-equals #[3] client.receive.payload
+  expect-equals 3 client.dropped-messages
+  client.close --force
+  client.wait-closed
+
+// The client gets no complete packet for longer than its keep-alive.
+slow-message-keeps-the-connection:
+  peer := Peer --wire=(Wire --max-packet-size=100_000)
+  client := new-client [peer] --keep-alive=(Duration --s=1)
+  client.start
+  peer.accept
+  client.wait-connected
+  bytes := (Wire).encode (PublishPacket "x" (ByteArray 10_000) --qos=1 --retain=false --packet-id=1)
+  for i := 0; i < bytes.size; i += 2_000:
+    peer.send-bytes bytes[i..min bytes.size i + 2_000]
+    sleep --ms=500
+  while true:
+    packet := peer.receive
+    if packet is PubAckPacket: break
+    // The peer doesn't answer.
+    expect packet is PingReqPacket
+  expect-equals "online" client.connection-state
+  client.close --force
+  client.wait-closed
 
 acknowledgments-around-a-full-inbox:
   peer := Peer
@@ -365,11 +405,13 @@ default-limits-fit-together:
     client.wait-closed
 
 main:
-  with-timeout --ms=15_000:
+  with-timeout --ms=20_000:
     burst-of-retained-messages
     full-inbox-pauses-the-reader
     full-inbox-counts-bytes
-    message-larger-than-inbox-fails
+    messages-larger-than-the-inbox-are-dropped
+    messages-larger-than-a-packet-are-dropped
+    slow-message-keeps-the-connection
     acknowledgments-around-a-full-inbox
     operations-while-receiving
     close-wakes-the-paused-reader --no-force

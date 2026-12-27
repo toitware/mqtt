@@ -53,6 +53,7 @@ class Client:
   reader_/Task? := null
   connection_/PacketConnection_? := null
   connected-since_/int? := null
+  dropped-messages_/int := 0
   /**
   The operation that was taken from the queue, but isn't in $pending_ yet.
 
@@ -69,8 +70,8 @@ class Client:
     25 KB, or up to 50 KB if the messages are almost as large as the largest packet.
     Increase the limits for larger messages, or if there is more memory.
 
-  The $max-packet-size is the limit for a whole packet, in both directions. Receiving a
-    larger packet ends the client with a $CapacityError.
+  The $max-packet-size is the limit for a whole packet, in both directions. The client drops
+    larger messages from the broker; see $dropped-messages.
 
   The $max-pending-bytes limit all operations that aren't completed yet. When they are
     exhausted, then $publish, $subscribe, and $unsubscribe wait. The number of operations
@@ -80,8 +81,8 @@ class Client:
     (topics and payloads). When it is full, then the client stops reading; see $receive.
     One more message, which has been read already, is waiting for room.
 
-  By default, the byte limits are 8 KB, but always large enough for the largest packet. If
-    $max-incoming-bytes is smaller than a message, then this message ends the client, too.
+  By default, the byte limits are 8 KB, but always large enough for the largest packet. The
+    client also drops messages that are larger than $max-incoming-bytes.
 
   The $wire_ is for the clients of other protocol versions.
   */
@@ -103,7 +104,7 @@ class Client:
     connector_ = connector
     options_ = options
     retry_ = retry
-    this.wire_ = wire_ or (Wire --max-packet-size=max-packet-size)
+    this.wire_ = wire_ or (Wire --max-packet-size=max-packet-size --skips-large-messages)
     state_ = ClientState_ options.max-pending max-pending-bytes max-incoming max-incoming-bytes
     timeout_ = io-timeout
     max-subscriptions_ = max-subscriptions
@@ -117,6 +118,14 @@ class Client:
   /** The most recent attempt failure, retained even after recovery. */
   last-connection-error -> any:
     return state_.last-connection-error
+
+  /**
+  The number of messages that the client dropped because they were larger than its limits.
+
+  The client acknowledges them. Otherwise the broker would send them again.
+  */
+  dropped-messages -> int:
+    return dropped-messages_
 
   /** Starts the lifetime owner. Call exactly once. */
   start -> none:
@@ -381,7 +390,8 @@ class Client:
   /** The main loop of the owner while there is a connection. Returns when the client is closed. */
   exchange-packets_ connection/PacketConnection_ keepalive/KeepAlive_ -> none:
     while not state_.stopping:
-      keepalive.read state_.last-progress
+      // A large message needs some time, but shows that the broker is there.
+      keepalive.read (max state_.last-progress connection.last-read)
       if state_.paused and keepalive.is-stalled Time.monotonic-us:
         stalled := CapacityError "incoming messages"
         // If this already happened, and the application still hasn't taken a message, then
@@ -542,11 +552,10 @@ class Client:
       keepalive.received-pong
     else if packet is PublishPacket:
       // The message is already in the inbox.
-      qos := (packet as PublishPacket).qos
-      if qos == 0: return false
-      connection.write
-          qos == 1 ? (PubAckPacket --packet-id=packet.packet-id) : (PubRecPacket --packet-id=packet.packet-id)
-      return true
+      return acknowledge_ packet --qos=(packet as PublishPacket).qos connection
+    else if packet is SkippedMessagePacket:
+      dropped-messages_++
+      return acknowledge_ packet --qos=(packet as SkippedMessagePacket).qos connection
     else if packet is PubRelPacket:
       is-known := state_.release-message packet.packet-id
       connection.write
@@ -564,6 +573,13 @@ class Client:
     else:
       throw (ProtocolError "unexpected packet")
     return false
+
+  /** Acknowledges a message of the broker. Returns whether that was necessary. */
+  acknowledge_ packet/Packet --qos/int connection/PacketConnection_ -> bool:
+    if qos == 0: return false
+    connection.write
+        qos == 1 ? (PubAckPacket --packet-id=packet.packet-id) : (PubRecPacket --packet-id=packet.packet-id)
+    return true
 
   /** Handles the acknowledgment for an $operation. Returns whether it wrote an answer. */
   handle-acknowledgment_ packet/Packet operation/Operation_ connection/PacketConnection_ -> bool:

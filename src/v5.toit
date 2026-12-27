@@ -134,7 +134,7 @@ It works like the client for MQTT 3.1.1; see $v3.Client. In addition:
   a $ReasonError. If the broker ends the connection, then $last-connection-error, or the
   error that ends the client, contains one.
 - The client tells the broker the size of its inbox, and the largest packet it accepts. The
-  broker skips larger messages, instead of ending the client.
+  broker skips messages that are larger than a packet, so $dropped-messages doesn't count them.
 - An $Authenticator can exchange messages with the broker to authenticate the client.
 - The client respects the limits of the broker. An operation that needs a feature the
   broker doesn't have fails, but the client continues.

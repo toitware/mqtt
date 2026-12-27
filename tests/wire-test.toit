@@ -58,6 +58,24 @@ main:
   failure := catch: (Wire --max-packet-size=8).read (io.Reader #[0x30, 127])
   expect failure is CapacityError
 
+  // Unless that's not wanted, only the beginning of a large message is interpreted.
+  skipping := Wire --max-packet-size=8 --skips-large-messages
+  3.repeat: | qos/int |
+    large := (Wire).encode (PublishPacket "topic" (ByteArray 1000) --qos=qos --retain=false --packet-id=(qos > 0 ? 7 : null))
+    reader := Fragments large + ((Wire).encode PingRespPacket)
+    skipped := (skipping.read reader) as SkippedMessagePacket
+    expect-equals qos skipped.qos
+    expect-equals (qos > 0 ? 7 : null) skipped.packet-id
+    expect (skipping.read reader) is PingRespPacket
+    expect-not-null (catch: skipping.read (Fragments large[..900]))
+  [
+    #[0x36, 7, 0, 1, 'x', 0, 1, 0, 0],
+    #[0x32, 7, 0, 1, 'x', 0, 0, 0, 0],
+    #[0x32, 7, 0, 4, 'x', 0, 0, 0, 0],
+  ].do: | bytes/ByteArray |
+    expect (catch: skipping.read (io.Reader bytes)) is ProtocolError
+  expect (catch: skipping.read (io.Reader #[0x90, 127])) is CapacityError
+
   // Truncation is never mistaken for a complete, acknowledged message.
   encoded.size.repeat: | length |
     if length == 0: continue.repeat
