@@ -105,8 +105,13 @@ In addition to MQTT 3.1.1, the client supports:
   `--retain-handling`, and `--id`.
 - Flow control in both directions, and packet size limits. An operation that the broker
   doesn't support fails, without closing the connection.
-
-Topic aliases and AUTH packets are not supported.
+- Shared subscriptions. Clients that subscribe to `$share/<group>/<filter>` together receive
+  each message once.
+- `--max-topic-aliases`. The client and the broker then replace repeated topics with a number.
+  Both have to keep these topics in memory, so the default is zero.
+- An `Authenticator`, for methods that need more than a username and a password. It can
+  exchange messages with the broker, also while the client is connected; see
+  `reauthenticate`.
 
 ## Embedded broker
 
@@ -137,9 +142,12 @@ exhausted.
 
 The broker in `mqtt.v5-broker` accepts MQTT 5 and MQTT 3.1.1 clients at the same time, and
 they can exchange messages. It has the same constructor. The one in `mqtt.broker` only
-accepts MQTT 3.1.1, and is smaller. The broker for MQTT 5 doesn't support shared
-subscriptions, topic aliases, and AUTH packets, and tells its clients so. The
-properties of messages use the budget for payloads.
+accepts MQTT 3.1.1, and is smaller. The properties of messages use the budget for payloads.
+
+The broker for MQTT 5 also supports shared subscriptions, topic aliases
+(`--max-topic-aliases`), and authentication exchanges. `--authentication` is a map from the
+name of a method to a lambda that creates an `Authentication` object for each exchange. It
+doesn't come with any methods.
 
 See [storage and memory budgets](docs/storage.md) for the RAM cache and file spill
 store, including the filesystem interface for SD storage. Payload spill survives

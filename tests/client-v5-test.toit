@@ -16,7 +16,8 @@ class Scenario:
   client/mqtt.Client
   peers/List
 
-  constructor --connections/int=1 --options/mqtt.SessionOptions?=null --max-incoming/int=16:
+  constructor --connections/int=1 --options/mqtt.SessionOptions?=null --max-incoming/int=16
+      --max-topic-aliases/int=0:
     peers = List connections: Peer --wire=(WireV5 --max-packet-size=16_384)
     connector := ScriptConnector
     peers.do: connector.links.add it.client-link
@@ -24,6 +25,7 @@ class Scenario:
         --options=(options or (mqtt.SessionOptions --client-id="test" --keep-alive=Duration.ZERO))
         --retry=(mqtt.RetryPolicy --attempts=2 --initial-delay=Duration.ZERO --maximum-delay=Duration.ZERO)
         --max-incoming=max-incoming
+        --max-topic-aliases=max-topic-aliases
     client.start
 
   peer -> Peer: return peers.first
@@ -281,6 +283,92 @@ will-has-properties:
   expect-equals 5 received.properties[Properties.WILL-DELAY]
   expect-equals "x" received.properties.content-type
 
+topic-aliases:
+  scenario := Scenario --connections=2 --max-topic-aliases=5
+  defer: scenario.close
+  2.repeat: | index/int |
+    peer/Peer := scenario.peers[index]
+    request := peer.accept --properties=(Properties.from-map {Properties.TOPIC-ALIAS-MAXIMUM: 1})
+    expect-equals 5 request.properties[Properties.TOPIC-ALIAS-MAXIMUM]
+    scenario.client.wait-connected
+    // The peer only accepts one alias, and forgets it with the connection.
+    peer.accept-aliases 1
+    ["sensors/a", "sensors/a", "sensors/b"].do:
+      receipt := scenario.client.publish it "x"
+      sent := peer.receive as PublishPacket
+      expect-equals it sent.topic
+      peer.send (PubAckPacket --packet-id=sent.packet-id)
+      receipt.wait
+    peer.send-bytes #[0x30, 7, 0, 1, 'a', 3, 0x23, 0, 5]
+    peer.send-bytes #[0x30, 6, 0, 0, 3, 0x23, 0, 5]
+    2.repeat: expect-equals "a" scenario.client.receive.topic
+    if index == 0: peer.close
+
+class TestAuthenticator implements mqtt.Authenticator:
+  results/List := []
+  method -> string: return "test"
+  start -> ByteArray?: return #[1]
+  respond challenge/ByteArray? -> ByteArray?:
+    if challenge == #[0]: throw "bad challenge"
+    return challenge + #[2]
+  finish data/ByteArray? -> none: results.add data
+
+auth reason-code/int data/ByteArray -> AuthPacket:
+  return AuthPacket --reason-code=reason-code --properties=(auth-properties data)
+
+auth-properties data/ByteArray -> Properties:
+  return Properties.from-map {
+    Properties.AUTHENTICATION-METHOD: "test",
+    Properties.AUTHENTICATION-DATA: data,
+  }
+
+authentication-exchange:
+  authenticator := TestAuthenticator
+  options := mqtt.SessionOptions --client-id="x" --keep-alive=Duration.ZERO --authenticator=authenticator
+  scenario := Scenario --connections=2 --options=options
+  client := scenario.client
+  data := : | packet/Packet |
+    expect-equals "test" packet.properties[Properties.AUTHENTICATION-METHOD]
+    packet.properties[Properties.AUTHENTICATION-DATA]
+  peer := scenario.peer
+  expect-equals #[1] (data.call peer.receive)
+  [5, 6].do:
+    peer.send (auth AuthPacket.CONTINUE #[it])
+    expect-equals #[it, 2] (data.call (peer.receive as AuthPacket))
+  peer.send (ConnAckPacket --properties=(auth-properties #[9]))
+  client.wait-connected
+  expect-equals [#[9]] authenticator.results
+
+  receipt := client.reauthenticate
+  again := peer.receive as AuthPacket
+  expect-equals AuthPacket.REAUTHENTICATE again.reason-code
+  expect-equals #[1] (data.call again)
+  expect-equals "ALREADY_AUTHENTICATING" (catch: client.reauthenticate.wait).kind
+  peer.send (auth AuthPacket.CONTINUE #[7])
+  expect-equals #[7, 2] (data.call peer.receive)
+  expect-not receipt.is-complete
+  peer.send (auth AuthPacket.SUCCESS #[8])
+  receipt.wait
+  expect-equals [#[9], #[8]] authenticator.results
+
+  // A new connection also authenticates the client.
+  receipt = client.reauthenticate
+  peer.receive
+  peer.close
+  peer = scenario.peers[1]
+  peer.receive
+  expect-not receipt.is-complete
+  peer.send (ConnAckPacket --session-present --properties=(auth-properties #[3]))
+  receipt.wait
+
+  // The client doesn't try again if the authenticator fails.
+  receipt = client.reauthenticate
+  peer.receive
+  peer.send (auth AuthPacket.CONTINUE #[0])
+  failure := catch: client.wait-closed
+  expect-equals "AUTHENTICATION_FAILED" failure.kind
+  expect-equals failure (catch: receipt.wait)
+
 main:
   with-timeout --ms=10_000:
     messages-have-properties
@@ -299,3 +387,5 @@ main:
     server-keep-alive-is-used
     violations-are-reported
     will-has-properties
+    topic-aliases
+    authentication-exchange

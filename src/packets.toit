@@ -26,7 +26,7 @@ abstract class Packet:
     connection. Programs that only use MQTT 3.1.1 never create an instance of
     $Properties, and thus don't contain any of its code.
   */
-  properties/Properties?
+  properties/Properties? := ?
 
   constructor .type --.packet-id=null --.properties=null:
 
@@ -88,6 +88,12 @@ class PublishPacket extends Packet:
   constructor .topic .payload --.qos --.retain --packet-id/int? --.duplicate=false
       --properties/Properties?=null:
     super TYPE --packet-id=packet-id --properties=properties
+
+  /** Returns a copy with a different $topic and different $properties. */
+  with topic/string properties/Properties? -> PublishPacket:
+    return PublishPacket topic payload --qos=qos --retain=retain --packet-id=packet-id
+        --duplicate=duplicate
+        --properties=properties
 
   /** The number of bytes that are charged to a queue that contains this packet. */
   content-size -> int:
@@ -243,3 +249,20 @@ class DisconnectPacket extends Packet:
 
   stringify -> string:
     return "Disconnect"
+
+/** A step of an exchange that authenticates the client. Only exists in MQTT 5. */
+class AuthPacket extends Packet:
+  static TYPE ::= 15
+
+  static SUCCESS ::= 0x00
+  static CONTINUE ::= 0x18
+  static REAUTHENTICATE ::= 0x19
+
+  /** One of the constants of this class. */
+  reason-code /int
+
+  constructor --.reason-code --properties/Properties?:
+    super TYPE --properties=properties
+
+  stringify -> string:
+    return "Auth: $reason-code"

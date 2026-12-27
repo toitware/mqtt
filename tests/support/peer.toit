@@ -6,7 +6,9 @@ import io
 import mqtt.link show *
 import mqtt.packets show *
 import mqtt.properties show Properties
+import mqtt.topic-aliases show TopicAliases
 import mqtt.wire show *
+import mqtt.wire-v5 show WireV5
 
 /** A scripted byte stream. Tests explicitly choose every broker response. */
 monitor Pipe:
@@ -61,6 +63,9 @@ class Peer:
     link.write (wire_.encode packet)
   send-bytes bytes/ByteArray:
     link.write bytes
+  /** Accepts topic aliases from the client or the broker. Requires a $WireV5. */
+  accept-aliases count/int:
+    (wire_ as WireV5).aliases = TopicAliases --max-incoming=count --max-topic-size=1000
   accept --session-present/bool=false --properties/Properties?=null -> ConnectPacket:
     request := receive
     if request is not ConnectPacket: throw "EXPECTED_CONNECT"

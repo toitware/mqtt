@@ -8,6 +8,7 @@ A broker for clients that use MQTT 5 or MQTT 3.1.1.
 Programs that only import the `mqtt.broker` library don't contain any code for MQTT 5.
 */
 
+import .authentication
 import .broker as v3
 import .broker-state
 import .bytes
@@ -17,11 +18,13 @@ import .packets
 import .payload-store
 import .properties
 import .reason
+import .shared-subscriptions
+import .topic-aliases
 import .topic-qos
 import .wire
 import .wire-v5
 
-export BrokerLimits PayloadStore MemoryPayloadStore
+export Authentication BrokerLimits PayloadStore MemoryPayloadStore
 
 /**
 An embedded broker for MQTT 5 and MQTT 3.1.1, with explicit resource budgets.
@@ -35,16 +38,37 @@ The broker drops messages that expire before it can send them, publishes wills a
   delay, and removes expired sessions, without a call to $expire-sessions. If it can't store a
   message with QoS 1 or 2, then it tells an MQTT 5 client so, instead of closing the connection.
 
-It doesn't support shared subscriptions, topic aliases, and authentication with AUTH
-  packets, and tells the clients so.
+Clients that subscribe to `\$share/<group>/<filter>` share the messages. The broker prefers
+  sessions that are connected, and takes turns.
 */
 class Broker extends v3.Broker:
-  /** Constructs a broker. See $(v3.Broker.constructor listener). */
+  max-topic-aliases_/int
+  authentication_/Map
+
+  /**
+  Constructs a broker. See $(v3.Broker.constructor listener).
+
+  The $authentication map contains a lambda for each supported method of the authentication
+    packets of MQTT 5. It is called with the $ConnectPacket for each exchange, and returns an
+    $Authentication object. A client that uses one of these methods doesn't need the approval of
+    the $authenticate lambda. If the map isn't empty, but there is no $authenticate lambda, then
+    all clients have to use one of these methods.
+
+  If $max-topic-aliases is greater than zero, then each client can replace that many topics
+    with a number. The broker keeps these topics in memory for each connection, in
+    addition to the $limits.
+  */
   constructor listener/Listener --limits/BrokerLimits=BrokerLimits
       --store/PayloadStore=MemoryPayloadStore
-      --authenticate/Lambda?=null:
+      --authenticate/Lambda?=null
+      --authentication/Map={:}
+      --max-topic-aliases/int=0:
+    if not 0 <= max-topic-aliases <= 0xffff: throw "INVALID_ARGUMENT"
+    max-topic-aliases_ = max-topic-aliases
+    authentication_ = authentication
     super listener --limits=limits --store=store --authenticate=authenticate
         --wire=(NegotiatingWire_ --max-packet-size=limits.packet-bytes)
+        --shared=SharedSubscriptions
 
   /** See $super. */
   start -> none:
@@ -66,13 +90,45 @@ class Broker extends v3.Broker:
 
   wire-for_ request/ConnectPacket -> Wire:
     if not request.properties: return (wire_ as NegotiatingWire_).v3
-    if request.properties[Properties.AUTHENTICATION-METHOD]:
-      throw (ViolationError ReasonCode.BAD-AUTHENTICATION-METHOD "extended authentication")
-    return BrokerWire_ --max-packet-size=limits_.packet-bytes
+    wire := BrokerWire_ --max-packet-size=limits_.packet-bytes
         --max-outgoing-size=(request.properties[Properties.MAXIMUM-PACKET-SIZE] or limits_.packet-bytes)
+    if max-topic-aliases_ > 0:
+      wire.aliases = TopicAliases --max-incoming=max-topic-aliases_ --max-topic-size=limits_.topic-bytes
+      wire.aliases.max-outgoing =
+          min max-topic-aliases_ (request.properties[Properties.TOPIC-ALIAS-MAXIMUM] or 0)
+    return wire
 
-  connack_ request/ConnectPacket attachment/Attachment_ -> ConnAckPacket:
-    if not request.properties: return super request attachment
+  authorize_ request/ConnectPacket connection/PacketConnection_ -> none:
+    method := request.properties and request.properties[Properties.AUTHENTICATION-METHOD]
+    if not method:
+      if not authenticate_ and not authentication_.is-empty: throw v3.NotAuthorizedError_
+      super request connection
+      return
+    create := authentication_.get method --if-absent=:
+      throw (ViolationError ReasonCode.BAD-AUTHENTICATION-METHOD "unknown authentication method")
+    authentication := ClientAuthentication_ method create
+    answer := authentication.start request request
+    while answer.reason-code == AuthPacket.CONTINUE:
+      connection.write answer
+      packet := connection.read
+      if packet is not AuthPacket: throw (ProtocolError "expected AUTH")
+      answer = authentication.continue_ (packet as AuthPacket)
+    connection.authentication = authentication
+
+  handle-packet_ packet/Packet request/ConnectPacket session/BrokerSession_ generation/int
+      connection/PacketConnection_ -> Packet?:
+    if packet is not AuthPacket: return super packet request session generation connection
+    authentication/ClientAuthentication_? := connection.authentication
+    if not authentication: throw (ProtocolError "unexpected AUTH")
+    auth := packet as AuthPacket
+    failure := catch --unwind=(: it is not v3.NotAuthorizedError_):
+      if auth.reason-code == AuthPacket.REAUTHENTICATE: return authentication.start request auth
+      return authentication.continue_ auth
+    throw (ViolationError ReasonCode.NOT-AUTHORIZED "authentication failed")
+
+  connack_ request/ConnectPacket attachment/Attachment_ connection/PacketConnection_ -> ConnAckPacket:
+    if not request.properties: return super request attachment connection
+    authentication/ClientAuthentication_? := connection.authentication
     session := attachment.session
     expiry := session.expiry-us / 1_000_000
     requested-expiry := request.properties[Properties.SESSION-EXPIRY] or 0
@@ -82,7 +138,9 @@ class Broker extends v3.Broker:
           Properties.ASSIGNED-CLIENT-ID: request.client-id == "" ? session.id : null,
           Properties.RECEIVE-MAXIMUM: min 0xffff limits_.unreleased-per-session,
           Properties.MAXIMUM-PACKET-SIZE: limits_.packet-bytes,
-          Properties.SHARED-AVAILABLE: 0,
+          Properties.TOPIC-ALIAS-MAXIMUM: max-topic-aliases_ == 0 ? null : max-topic-aliases_,
+          Properties.AUTHENTICATION-METHOD: authentication and authentication.method,
+          Properties.AUTHENTICATION-DATA: authentication and authentication.result,
         }
 
   refusal_ request/ConnectPacket? failure/any -> ConnAckPacket?:
@@ -138,5 +196,46 @@ class BrokerWire_ extends WireV5:
 
   validate-options_ entry/TopicQos -> none:
     super entry
-    if entry.topic.starts-with "\$share/":
-      throw (ViolationError ReasonCode.SHARED-SUBSCRIPTIONS-NOT-SUPPORTED "shared subscription")
+    SharedSubscriptions.validate entry.topic
+    if entry.no-local and entry.topic.starts-with "\$share/": throw "shared subscription without own messages"
+
+/** The authentication of one client, which can be repeated while it is connected. */
+class ClientAuthentication_:
+  method/string
+  create_/Lambda
+  /** The current exchange, or null if the client is authenticated. */
+  exchange_/Authentication? := null
+  /** The data for the client from the last successful exchange. */
+  result/ByteArray? := null
+
+  constructor .method .create_:
+
+  /** Starts an exchange with the data in the $packet. Returns the answer. */
+  start request/ConnectPacket packet/Packet -> AuthPacket:
+    guard_: exchange_ = create_.call request
+    return step_ packet
+
+  /** Continues the exchange. The answer is a success if the client is authenticated. */
+  continue_ packet/AuthPacket -> AuthPacket:
+    if packet.reason-code != AuthPacket.CONTINUE or not exchange_: throw (ProtocolError "unexpected AUTH")
+    return step_ packet
+
+  step_ packet/Packet -> AuthPacket:
+    if packet.properties[Properties.AUTHENTICATION-METHOD] != method:
+      throw (ProtocolError "different authentication method")
+    data := packet.properties[Properties.AUTHENTICATION-DATA]
+    challenge/ByteArray? := null
+    guard_:
+      challenge = exchange_.respond data
+      if not challenge: result = exchange_.result
+    if not challenge: exchange_ = null
+    return AuthPacket --reason-code=(challenge ? AuthPacket.CONTINUE : AuthPacket.SUCCESS)
+        --properties=Properties.from-map {
+          Properties.AUTHENTICATION-METHOD: method,
+          Properties.AUTHENTICATION-DATA: challenge or result,
+        }
+
+  /** Runs code of the application. Any failure means that the client isn't authenticated. */
+  static guard_ [block] -> none:
+    failure := catch --unwind=(: it == DEADLINE-EXCEEDED-ERROR): block.call
+    if failure: throw v3.NotAuthorizedError_

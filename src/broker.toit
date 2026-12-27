@@ -9,6 +9,7 @@ import .link
 import .packets
 import .payload-store
 import .properties
+import .shared-subscriptions
 import .topics
 import .wire
 
@@ -67,15 +68,16 @@ class Broker:
 
   If the $authenticate lambda is given, then it is called with the $ConnectPacket of each
     client, and returns whether the client is allowed to connect.
-  The $wire is for brokers of other protocol versions.
+  The $wire and the $shared subscriptions are for brokers of other protocol versions.
   */
   constructor listener/Listener --limits/BrokerLimits=BrokerLimits
       --store/PayloadStore=MemoryPayloadStore
       --authenticate/Lambda?=null
-      --wire/Wire?=null:
+      --wire/Wire?=null
+      --shared/SharedSubscriptions?=null:
     listener_ = listener
     limits_ = limits
-    state_ = BrokerState_ limits store
+    state_ = BrokerState_ limits store shared
     tasks_ = BrokerTasks_ limits.connections
     wire_ = wire or (Wire --max-packet-size=limits.packet-bytes)
     authenticate_ = authenticate
@@ -173,7 +175,11 @@ class Broker:
   /** The codec for a client that sent the given $request. */
   wire-for_ request/ConnectPacket -> Wire: return wire_
 
-  connack_ request/ConnectPacket attachment/Attachment_ -> ConnAckPacket:
+  /** Throws if the client isn't allowed to connect. */
+  authorize_ request/ConnectPacket connection/PacketConnection_ -> none:
+    if authenticate_ and not authenticate_.call request: throw NotAuthorizedError_
+
+  connack_ request/ConnectPacket attachment/Attachment_ connection/PacketConnection_ -> ConnAckPacket:
     return ConnAckPacket --session-present=attachment.resumed
 
   /**
@@ -209,7 +215,7 @@ class Broker:
         if packet is not ConnectPacket: throw (ProtocolError "expected CONNECT")
         request = packet as ConnectPacket
         connection.wire = wire-for_ request
-        if authenticate_ and not authenticate_.call request: throw NotAuthorizedError_
+        authorize_ request connection
       attachment = state_.attach request connection Time.monotonic-us
     if failure:
       refusal := refusal_ request failure
@@ -230,7 +236,7 @@ class Broker:
     defer: | is-exception exception |
       if is-exception: farewell_ request connection exception.value
 
-    connection.write (connack_ request attachment)
+    connection.write (connack_ request attachment connection)
     writer = task --background::
       writer-failure = catch:
         write-deliveries_ session generation connection
@@ -247,7 +253,7 @@ class Broker:
         expiry := packet.properties ? packet.properties[Properties.SESSION-EXPIRY] : null
         if expiry: state_.set-expiry session generation expiry
         return
-      answer := handle-packet_ packet request session generation
+      answer := handle-packet_ packet request session generation connection
       if answer: connection.write answer
 
   /** Sends messages until the connection isn't the current one of the session anymore. */
@@ -258,7 +264,8 @@ class Broker:
       state_.sent session generation entry[0] --accept=(not failure)
 
   /** Returns the answer to the $packet of a client, or null if there is none. */
-  handle-packet_ packet/Packet request/ConnectPacket session/BrokerSession_ generation/int -> Packet?:
+  handle-packet_ packet/Packet request/ConnectPacket session/BrokerSession_ generation/int
+      connection/PacketConnection_ -> Packet?:
     if packet is PublishPacket:
       publish := packet as PublishPacket
       failure := catch --unwind=(: not publish-refusal_ request publish it):

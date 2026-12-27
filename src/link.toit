@@ -130,6 +130,8 @@ class PacketConnection_:
   link/Link
   /** The codec. The broker only knows which version a client uses after its first packet. */
   wire/Wire := ?
+  /** How the client is authenticated. Only used by the broker for MQTT 5. */
+  authentication/any := null
   reader_/io.Reader
   writer_/io.Writer
   writing_/monitor.Mutex := monitor.Mutex

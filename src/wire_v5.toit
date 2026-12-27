@@ -7,6 +7,7 @@ import .bytes
 import .packets
 import .properties
 import .reason
+import .topic-aliases
 import .topic-qos
 import .topics
 import .wire
@@ -14,10 +15,12 @@ import .wire
 /**
 A bounded MQTT 5 codec.
 
-It never accepts topic aliases. Peers may only use them if we allow it, and neither
-  the client nor the broker does.
+Peers may only use topic aliases if there are $aliases. In that case, the codec belongs to
+  a single connection. Packets never contain an alias outside of this class.
 */
 class WireV5 extends Wire:
+  aliases/TopicAliases? := null
+
   constructor --max-packet-size/int --max-outgoing-size/int?=null:
     super --max-packet-size=max-packet-size
     if max-outgoing-size: this.max-outgoing-size = max-outgoing-size
@@ -69,7 +72,24 @@ class WireV5 extends Wire:
       reason-code := body.is-empty ? 0 : body.uint8
       return DisconnectPacket --reason-code=reason-code
           --properties=(read-optional-properties_ body --kind=kind)
-    return super kind flags body
+    if kind == AuthPacket.TYPE:
+      reason-code := body.is-empty ? 0 : body.uint8
+      return AuthPacket --reason-code=reason-code
+          --properties=(read-optional-properties_ body --kind=kind)
+    packet := super kind flags body
+    if packet is PublishPacket and aliases: return aliases.resolve (packet as PublishPacket)
+    return packet
+
+  encode-frame_ packet/Packet -> ByteArray:
+    if packet is PublishPacket and aliases:
+      short := aliases.shorten (packet as PublishPacket)
+      if short:
+        result := super short
+        // Introducing an alias needs a few more bytes.
+        if result.size <= max-outgoing-size:
+          aliases.remember short
+          return result
+    return super packet
 
   read-optional-properties_ body/Bytes --kind/int -> Properties:
     return body.is-empty ? Properties : read-properties_ body --kind=kind
@@ -83,6 +103,8 @@ class WireV5 extends Wire:
       (packet as UnsubAckPacket).reason-codes.do: buffer.write-byte it
     else if packet is DisconnectPacket:
       write-reason_ buffer packet (packet as DisconnectPacket).reason-code
+    else if packet is AuthPacket:
+      write-reason_ buffer packet (packet as AuthPacket).reason-code
 
   /** Success without properties is the default, and isn't written. */
   write-reason_ buffer/io.Buffer packet/Packet code/int -> none:
@@ -94,6 +116,10 @@ class WireV5 extends Wire:
     super packet
     if packet is UnsubAckPacket and (packet as UnsubAckPacket).reason-codes.is-empty:
       throw "empty unsuback"
+    if packet is AuthPacket:
+      code := (packet as AuthPacket).reason-code
+      if code != AuthPacket.SUCCESS and code != AuthPacket.CONTINUE and code != AuthPacket.REAUTHENTICATE:
+        throw "auth reason code"
 
   validate-credentials_ packet/ConnectPacket -> none:
     // The broker chooses an ID if there is none, and a password doesn't need a username.

@@ -41,7 +41,8 @@ BROKER ::= """
   """
 
 /** The files with code that is only for MQTT 5. */
-V5-FILES ::= ["/properties.toit", "/reason.toit", "/wire_v5.toit", "/v5.toit", "/v5_broker.toit"]
+V5-FILES ::= ["/properties.toit", "/reason.toit", "/wire_v5.toit", "/v5.toit", "/v5_broker.toit",
+    "/authentication.toit", "/shared_subscriptions.toit", "/topic_aliases.toit"]
 
 main args:
   toit := args[0]

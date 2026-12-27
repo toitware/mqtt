@@ -131,6 +131,7 @@ v5-client-with-mosquitto:
     process.wait
   client := v5.Client --connector=(v5.TcpConnector --host="127.0.0.1" --port=port)
       --options=(v5.SessionOptions --client-id="" --clean-session --session-expiry=(Duration --s=60))
+      --max-topic-aliases=5
       --retry=(v5.RetryPolicy --initial-delay=(Duration --ms=20) --maximum-delay=(Duration --ms=100))
   client.start
   defer: critical-do:
@@ -153,6 +154,13 @@ v5-client-with-mosquitto:
     expect-equals #[1, 2] message.properties.correlation-data
     expect-equals [v5.UserProperty "a" "b"] message.properties.user-properties
     (client.unsubscribe "state/#").wait
+    // The broker sends the second message with an alias, and accepts ours.
+    (client.subscribe "\$share/group/shared/topic").wait
+    3.repeat:
+      (client.publish "shared/topic" "$it").wait
+      message = client.receive
+      expect-equals "shared/topic" message.topic
+      expect-equals "$it" message.payload.to-string
     // The first attempts can fail, since the broker needs time to start.
     last-error := client.last-connection-error
     // More messages than the broker accepts without acknowledgments.
@@ -167,7 +175,7 @@ v5-broker-with-mosquitto-clients:
   defer: network.close
   socket := network.tcp-listen 0
   port := socket.local-address.port
-  broker := v5-server.Broker (v5.TcpListener socket)
+  broker := v5-server.Broker (v5.TcpListener socket) --max-topic-aliases=5
   broker.start
   defer: critical-do:
     broker.close
@@ -188,6 +196,24 @@ v5-broker-with-mosquitto-clients:
       value := pipe.backticks ["mosquitto_sub", "-V", version, "-h", "127.0.0.1", "-p", "$port",
           "-t", "sensor/#", "-q", "1", "-C", "1", "-W", "5", "-F", is-v5 ? "%p %C %P" : "%p"]
       expect-equals (is-v5 ? "42 text/plain unit:celsius" : "42") value.trim
+    // Each of two subscribers gets one of two messages. Mosquitto accepts aliases by default.
+    subscribers := List 2:
+      pipe.fork --use-path --create-stdout "mosquitto_sub" ["mosquitto_sub", "-V", "mqttv5",
+          "-h", "127.0.0.1", "-p", "$port", "-t", "\$share/group/shared", "-q", "1", "-C", "1", "-W", "5"]
+    while broker.stats["sessions"] < 2: sleep --ms=10
+    sleep --ms=100  // For the subscriptions.
+    2.repeat: broker.publish "shared" "$it".to-byte-array
+    values := subscribers.map: | process/pipe.Process |
+      value := process.stdout.in.read-all.to-string.trim
+      process.wait
+      value
+    values.sort --in-place
+    expect-equals ["0", "1"] values
+    pipe.backticks ["mosquitto_pub", "-V", "mqttv5", "-h", "127.0.0.1", "-p", "$port",
+        "-t", "sensor/temperature", "-m", "43", "-q", "1", "-r", "-D", "PUBLISH", "topic-alias", "3"]
+    value := pipe.backticks ["mosquitto_sub", "-V", "mqttv5", "-h", "127.0.0.1", "-p", "$port",
+        "-t", "sensor/#", "-C", "1", "-W", "5"]
+    expect-equals "43" value.trim
     expect-equals 0 broker.stats["client-errors"]
 
 main:

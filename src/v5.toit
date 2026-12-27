@@ -16,6 +16,7 @@ Programs that don't import this library don't contain any code for MQTT 5.
 */
 
 import io
+import .authentication
 import .client as v3
 import .client-state as v3
 import .completion
@@ -27,10 +28,11 @@ import .properties
 import .reason
 import .retry
 import .session-options as v3
+import .topic-aliases
 import .topic-qos
 import .wire-v5
 
-export Receipt MqttError ConnectionError ProtocolError CapacityError
+export Authenticator Receipt MqttError ConnectionError ProtocolError CapacityError
 export Connector Link TcpConnector TcpListener Listener RetryPolicy
 export Properties UserProperty ReasonCode ReasonError
 
@@ -82,6 +84,8 @@ class SessionOptions extends v3.SessionOptions:
   session-expiry/Duration
   /** Properties for the broker. Their meaning isn't part of MQTT. */
   user-properties/List
+  /** Authenticates the client. If null, then only the username and the password do that. */
+  authenticator/Authenticator?
 
   /**
   Variant of $(v3.SessionOptions.constructor --client-id).
@@ -107,7 +111,8 @@ class SessionOptions extends v3.SessionOptions:
       --last-will/v3.LastWill?=null
       --max-pending/int=v3.SessionOptions.DEFAULT-MAX-PENDING
       --session-expiry/Duration?=null
-      --.user-properties=[]:
+      --.user-properties=[]
+      --.authenticator=null:
     this.session-expiry = session-expiry or (clean-session ? Duration.ZERO : NEVER)
     Properties.to-seconds this.session-expiry  // Checks the range.
     super
@@ -129,11 +134,9 @@ It works like the client for MQTT 3.1.1; see $v3.Client. In addition:
   error that ends the client, contains one.
 - The client tells the broker the size of its inbox, and the largest packet it accepts. The
   broker skips larger messages, instead of ending the client.
+- An $Authenticator can exchange messages with the broker to authenticate the client.
 - The client respects the limits of the broker. An operation that needs a feature the
   broker doesn't have fails, but the client continues.
-
-It doesn't support topic aliases, or authentication with
-  AUTH packets.
 */
 class Client extends v3.Client:
   static NO-LOCAL_ ::= 0b100
@@ -145,8 +148,17 @@ class Client extends v3.Client:
   /** Whether the broker might have a session of this client object. */
   has-session_/bool := false
   client-id_/string := ?
+  max-topic-aliases_/int
+  /** The operation of $reauthenticate that the broker hasn't accepted yet. */
+  reauthentication_/v3.Operation_? := null
 
-  /** Constructs a client. See $(v3.Client.constructor --connector --options). */
+  /**
+  Constructs a client. See $(v3.Client.constructor --connector --options).
+
+  If $max-topic-aliases is greater than zero, then the client and the broker can replace that
+    many topics with a number after sending them once. This makes messages with long
+    topics smaller, but both sides must keep these topics in memory.
+  */
   constructor --connector/Connector --options/SessionOptions
       --retry/RetryPolicy=RetryPolicy
       --max-packet-size/int=8_192
@@ -154,7 +166,10 @@ class Client extends v3.Client:
       --max-incoming/int=16
       --max-incoming-bytes/int=(max 8_192 max-packet-size)
       --max-subscriptions/int=64
-      --io-timeout/Duration=(Duration --s=10):
+      --io-timeout/Duration=(Duration --s=10)
+      --max-topic-aliases/int=0:
+    if not 0 <= max-topic-aliases <= 0xffff: throw "INVALID_ARGUMENT"
+    max-topic-aliases_ = max-topic-aliases
     max-incoming_ = max-incoming
     client-id_ = options.client-id
     super
@@ -191,6 +206,8 @@ class Client extends v3.Client:
     Otherwise it is only true for messages that the broker sends because of a new subscription.
   The $retain-handling decides whether the broker sends retained messages: always (0), only if
     the client wasn't subscribed to the $filter yet (1), or never (2).
+  If the $filter has the form `\$share/<group>/<filter>`, then all clients with this filter
+    together receive each message once. Requires $receive-own.
   If an $id is given, then the matching messages contain it; see $Message.subscription-ids.
   */
   subscribe filter/string --max-qos/int=1
@@ -200,6 +217,7 @@ class Client extends v3.Client:
       --id/int?=null -> Receipt:
     if not 0 <= retain-handling <= 2: throw "INVALID_ARGUMENT"
     if id and not 1 <= id <= 0xfff_ffff: throw "INVALID_ARGUMENT"
+    if not receive-own and filter.starts-with "\$share/": throw "INVALID_ARGUMENT"
     options := retain-handling << 4
     if not receive-own: options |= NO-LOCAL_
     if retain-as-published: options |= RETAIN-AS-PUBLISHED_
@@ -211,15 +229,98 @@ class Client extends v3.Client:
     packet := receive-packet_
     return packet and Message packet
 
+  /**
+  Authenticates again, for example before a token expires. Doesn't interrupt the connection.
+
+  The receipt completes when the broker accepts the client. If it doesn't, then it closes the
+    connection.
+  Requires an authenticator; see $SessionOptions.
+  */
+  reauthenticate -> Receipt:
+    check-started_
+    if not authenticator_: throw "NO_AUTHENTICATOR"
+    return state_.submit 0:
+      v3.Operation_ (AuthPacket --reason-code=AuthPacket.REAUTHENTICATE --properties=null) 0
+
+  authenticator_ -> Authenticator?: return (options_ as SessionOptions).authenticator
+
+  /** Runs code of the application. If it fails, then connecting again would not help. */
+  static authenticate_ [block] -> any:
+    failure := catch --unwind=(: it == DEADLINE-EXCEEDED-ERROR or is-memory-error_ it): return block.call
+    throw (MqttError "AUTHENTICATION_FAILED" --cause=failure)
+
+  authentication-properties_ data/ByteArray? -> Map:
+    return {
+      Properties.AUTHENTICATION-METHOD: authenticator_.method,
+      Properties.AUTHENTICATION-DATA: data,
+    }
+
+  handshake_ connection/PacketConnection_ request/ConnectPacket -> ConnAckPacket:
+    if authenticator_:
+      data := authenticate_: authenticator_.start
+      request.properties = request.properties.with (authentication-properties_ data)
+    return super connection request
+
+  answer-handshake_ packet/Packet -> Packet:
+    if packet is not AuthPacket: return super packet
+    return continue-authentication_ (packet as AuthPacket)
+
+  continue-authentication_ packet/AuthPacket -> AuthPacket:
+    check-method_ packet
+    if packet.reason-code != AuthPacket.CONTINUE: throw (ProtocolError "unexpected AUTH")
+    challenge := packet.properties[Properties.AUTHENTICATION-DATA]
+    answer := authenticate_: authenticator_.respond challenge
+    return AuthPacket --reason-code=AuthPacket.CONTINUE
+        --properties=(Properties.from-map (authentication-properties_ answer))
+
+  finish-authentication_ packet/Packet -> none:
+    check-method_ packet
+    authenticate_: authenticator_.finish packet.properties[Properties.AUTHENTICATION-DATA]
+    if reauthentication_:
+      state_.complete reauthentication_
+      reauthentication_ = null
+
+  check-method_ packet/Packet -> none:
+    if not authenticator_ or packet.properties[Properties.AUTHENTICATION-METHOD] != authenticator_.method:
+      throw (ProtocolError "unexpected authentication method")
+
+  send-operation_ operation/v3.Operation_ connection/PacketConnection_ -> none:
+    if operation.packet is not AuthPacket:
+      super operation connection
+      return
+    if reauthentication_:
+      state_.complete operation --failure=(MqttError "ALREADY_AUTHENTICATING")
+      return
+    // If the connection breaks, then connecting again also authenticates.
+    reauthentication_ = operation
+    unsent_ = null
+    data := authenticate_: authenticator_.start
+    operation.packet.properties = Properties.from-map (authentication-properties_ data)
+    connection.write operation.packet
+
+  handle-packet_ packet/Packet connection/PacketConnection_ keepalive/KeepAlive_ -> bool:
+    if packet is not AuthPacket: return super packet connection keepalive
+    if not reauthentication_: throw (ProtocolError "unexpected AUTH")
+    auth := packet as AuthPacket
+    if auth.reason-code == AuthPacket.SUCCESS:
+      finish-authentication_ auth
+      return false
+    connection.write (continue-authentication_ auth)
+    return true
+
   connect-packet_ -> ConnectPacket:
     // The limit of the previous broker doesn't apply to this packet.
     wire_.max-outgoing-size = wire_.max-packet-size
+    if max-topic-aliases_ > 0:
+      (wire_ as WireV5).aliases = TopicAliases --max-incoming=max-topic-aliases_
+          --max-topic-size=wire_.max-packet-size
     options := options_ as SessionOptions
     expiry := Properties.to-seconds options.session-expiry
     properties := Properties.from-map {
       Properties.SESSION-EXPIRY: expiry == 0 ? null : expiry,
       Properties.RECEIVE-MAXIMUM: min v3.ClientState_.MAX-UNRELEASED max-incoming_,
       Properties.MAXIMUM-PACKET-SIZE: wire_.max-packet-size,
+      Properties.TOPIC-ALIAS-MAXIMUM: max-topic-aliases_ == 0 ? null : max-topic-aliases_,
       Properties.USER-PROPERTY: options.user-properties.is-empty ? null : options.user-properties,
     }
     return ConnectPacket client-id_
@@ -234,7 +335,11 @@ class Client extends v3.Client:
   accept-connack_ ack/ConnAckPacket -> Duration:
     if ack.return-code != 0:
       throw (connection-failure_ "CONNECTION_REFUSED" ack.return-code ack.properties)
+    if authenticator_: finish-authentication_ ack
     broker_ = ack.properties
+    if max-topic-aliases_ > 0:
+      (wire_ as WireV5).aliases.max-outgoing =
+          min max-topic-aliases_ (broker_[Properties.TOPIC-ALIAS-MAXIMUM] or 0)
     has-session_ = true
     client-id_ = broker_[Properties.ASSIGNED-CLIENT-ID] or client-id_
     wire_.max-outgoing-size = min

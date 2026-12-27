@@ -4,6 +4,7 @@
 
 import expect show *
 import mqtt.broker as v3
+import mqtt.errors show CapacityError
 import mqtt.last-will show LastWill
 import mqtt.packets show *
 import mqtt.properties show *
@@ -14,9 +15,12 @@ import mqtt.wire show Wire
 import mqtt.wire-v5 show WireV5
 import .support.peer
 
-with-broker --limits/BrokerLimits=BrokerLimits --authenticate/Lambda?=null [block] -> none:
+with-broker --limits/BrokerLimits=BrokerLimits --authenticate/Lambda?=null --authentication/Map={:}
+    --max-topic-aliases/int=0 [block] -> none:
   listener := MemoryListener
   broker := Broker listener --limits=limits --authenticate=authenticate
+      --authentication=authentication
+      --max-topic-aliases=max-topic-aliases
   broker.start
   defer:
     broker.close
@@ -72,7 +76,9 @@ connack-has-the-limits:
     expect-equals 100 properties[Properties.SESSION-EXPIRY]
     expect-null properties[Properties.MAXIMUM-QOS]
     expect-equals 64 properties[Properties.RECEIVE-MAXIMUM]
-    expect-equals 0 properties[Properties.SHARED-AVAILABLE]
+    expect-null properties[Properties.SHARED-AVAILABLE]
+    expect-null properties[Properties.TOPIC-ALIAS-MAXIMUM]
+    expect-null properties[Properties.AUTHENTICATION-METHOD]
     expect-equals 4096 properties[Properties.MAXIMUM-PACKET-SIZE]
     expect-not-null properties[Properties.ASSIGNED-CLIENT-ID]
 
@@ -262,9 +268,17 @@ clients-learn-why-they-are-disconnected:
     peer.send-bytes #[0x30, 6, 0, 0, 3, 0x23, 0, 1]
     expect-equals ReasonCode.TOPIC-ALIAS-INVALID (farewell.call peer)
 
+    ["\$share/a", "\$share//a", "\$share/a/", "\$share/+/a", "\$share/"].do: | filter/string |
+      peer = connect listener "y"
+      peer.send (SubscribePacket [TopicQos filter] --packet-id=1)
+      expect-equals ReasonCode.PROTOCOL-ERROR (farewell.call peer)
     peer = connect listener "y"
-    peer.send (SubscribePacket [TopicQos "\$share/group/a"] --packet-id=1)
-    expect-equals ReasonCode.SHARED-SUBSCRIPTIONS-NOT-SUPPORTED (farewell.call peer)
+    peer.send (SubscribePacket [TopicQos "\$share/group/a" --options=4] --packet-id=1)
+    expect-equals ReasonCode.PROTOCOL-ERROR (farewell.call peer)
+
+    peer = connect listener "y"
+    peer.send (AuthPacket --reason-code=AuthPacket.REAUTHENTICATE --properties=Properties)
+    expect-equals ReasonCode.PROTOCOL-ERROR (farewell.call peer)
 
     peer = request listener "y" --keep-alive=(Duration --s=1)
     peer.receive
@@ -283,6 +297,177 @@ refused-clients-get-a-reason:
   with-broker --limits=(BrokerLimits --sessions=1): | listener _ |
     connect listener "x"
     expect-equals ReasonCode.QUOTA-EXCEEDED (refused.call (request listener "y"))
+
+shared-subscriptions-take-turns:
+  with-broker: | listener broker/Broker |
+    broker.publish "a/x" #[0] --retain
+    first := connect listener "first"
+    second := connect listener "second"
+    [first, second].do:
+      expect-equals 1 (subscribe it (TopicQos "\$share/group/a/+") --id=3)
+      barrier it  // There is no retained message.
+    single := connect listener "single"
+    subscribe single (TopicQos "\$share/other/a/#")
+    // An old client doesn't know about shared subscriptions. It's a normal filter.
+    old := connect-v3 listener "old"
+    old.send (SubscribePacket [TopicQos "\$share/group/a/+"] --packet-id=1)
+    old.receive
+    4.repeat: broker.publish "a/x" #[it]
+    messages := List 2: receive-publish first
+    messages.add-all (List 2: receive-publish second)
+    messages.do: expect-equals [3] it.properties[Properties.SUBSCRIPTION-ID]
+    payloads := messages.map: it.payload[0]
+    payloads.sort --in-place
+    expect-equals [0, 1, 2, 3] payloads
+    4.repeat: expect-equals #[it] (receive-publish single).payload
+    [first, second, single, old].do: barrier it
+
+    second.send (UnsubscribePacket ["\$share/group/a/+"] --packet-id=2)
+    expect-equals [0] (second.receive as UnsubAckPacket).reason-codes
+    2.repeat: broker.publish "a/x" #[it]
+    2.repeat: expect-equals #[it] (receive-publish first).payload
+    barrier second
+    2.repeat: receive-publish single
+    [first, single].do: barrier it
+    expect-equals 0 broker.stats["deliveries"]
+
+shared-messages-prefer-connected-clients:
+  with-broker --limits=(BrokerLimits --queued-per-session=2): | listener broker/Broker |
+    filter := TopicQos "\$share/group/a"
+    expiry := {Properties.SESSION-EXPIRY: 100}
+    offline := connect listener "offline" --properties=expiry
+    subscribe offline filter
+    offline.send DisconnectPacket
+    expect-null offline.receive
+    online := connect listener "online" --properties=expiry
+    subscribe online filter
+    2.repeat: broker.publish "a" #[it]
+    received := List 2: receive-publish online --no-acknowledge
+    // The connected client can't take more messages.
+    2.repeat: broker.publish "a" #[2 + it]
+    expect (catch: broker.publish "a" #[4]) is CapacityError
+    received.do: online.send (PubAckPacket --packet-id=it.packet-id)
+    barrier online
+    offline = connect listener "offline" --properties=expiry
+    2.repeat: expect-equals #[2 + it] (receive-publish offline).payload
+
+shared-messages-survive-their-session:
+  with-broker: | listener broker/Broker |
+    filter := TopicQos "\$share/group/a" --max-qos=2
+    first := connect listener "first"
+    subscribe first filter
+    broker.publish "a" #[1]
+    broker.publish "a" #[2] --qos=2
+    broker.publish "a" #[3] --qos=0
+    3.repeat: receive-publish first --no-acknowledge
+    second := connect listener "second"
+    subscribe second filter
+    first.close
+    // The other client must not get the message with QoS 2, since it was sent already.
+    message := receive-publish second
+    expect-equals #[1] message.payload
+    expect-not message.duplicate
+    barrier second
+    expect-equals 0 broker.stats["deliveries"]
+    expect-equals 0 broker.stats["payload-bytes"]
+
+topic-aliases:
+  with-broker --max-topic-aliases=2: | listener broker/Broker |
+    peer := request listener "x" --properties={Properties.TOPIC-ALIAS-MAXIMUM: 1}
+    expect-equals 2 (peer.receive as ConnAckPacket).properties[Properties.TOPIC-ALIAS-MAXIMUM]
+    subscribe peer (TopicQos "long/#" --max-qos=0)
+    // Introduces the alias 2 and uses it.
+    peer.send-bytes #[0x30, 13, 0, 6, 'l', 'o', 'n', 'g', '/', 'a', 3, 0x23, 0, 2, 1]
+    peer.send-bytes #[0x30, 7, 0, 0, 3, 0x23, 0, 2, 2]
+    peer.accept-aliases 1
+    [1, 2].do:
+      message := receive-publish peer
+      expect-equals "long/a" message.topic
+      expect-equals #[it] message.payload
+    // Aliases belong to a connection.
+    other := connect listener "y"
+    other.send-bytes #[0x30, 7, 0, 0, 3, 0x23, 0, 2, 2]
+    expect-equals ReasonCode.PROTOCOL-ERROR (other.receive as DisconnectPacket).reason-code
+
+/** Asks for the double of a number. */
+class DoubleAuthentication implements Authentication:
+  challenge_/int? := null
+  respond data/ByteArray? -> ByteArray?:
+    if not challenge_:
+      challenge_ = data[0]
+      return data
+    if data[0] != 2 * challenge_: throw "wrong answer"
+    return null
+  result -> ByteArray?: return #[0xff]
+
+auth reason-code/int data/int --method/string="double" -> AuthPacket:
+  return AuthPacket --reason-code=reason-code --properties=(auth-properties data --method=method)
+
+auth-properties data/int --method/string="double" -> Properties:
+  return Properties.from-map {
+    Properties.AUTHENTICATION-METHOD: method,
+    Properties.AUTHENTICATION-DATA: #[data],
+  }
+
+authentication-exchange:
+  data := : | packet/Packet | packet.properties[Properties.AUTHENTICATION-DATA]
+  with-broker --authentication={"double": :: DoubleAuthentication}: | listener broker/Broker |
+    start := : request listener "x" --properties=(auth-properties it).values_
+    peer/Peer := start.call 4
+    challenge := peer.receive as AuthPacket
+    expect-equals AuthPacket.CONTINUE challenge.reason-code
+    expect-equals #[4] (data.call challenge)
+    expect-equals 0 broker.stats["sessions"]
+    peer.send (auth AuthPacket.CONTINUE 8)
+    accepted := peer.receive as ConnAckPacket
+    expect-equals 0 accepted.return-code
+    expect-equals "double" accepted.properties[Properties.AUTHENTICATION-METHOD]
+    expect-equals #[0xff] (data.call accepted)
+
+    // Other packets are handled while the client authenticates again.
+    peer.send (auth AuthPacket.REAUTHENTICATE 5)
+    expect-equals #[5] (data.call peer.receive)
+    barrier peer
+    peer.send (auth AuthPacket.CONTINUE 10)
+    success := peer.receive as AuthPacket
+    expect-equals AuthPacket.SUCCESS success.reason-code
+    expect-equals #[0xff] (data.call success)
+    // There is no exchange anymore.
+    peer.send (auth AuthPacket.CONTINUE 10)
+    expect-equals ReasonCode.PROTOCOL-ERROR (peer.receive as DisconnectPacket).reason-code
+
+    // Wrong answers.
+    peer = start.call 4
+    peer.receive
+    peer.send (auth AuthPacket.CONTINUE 9)
+    expect-equals ReasonCode.NOT-AUTHORIZED (peer.receive as ConnAckPacket).return-code
+    expect-null peer.receive
+    peer = start.call 4
+    peer.receive
+    peer.send (auth AuthPacket.CONTINUE 8)
+    peer.receive
+    peer.send (auth AuthPacket.REAUTHENTICATE 4)
+    peer.receive
+    peer.send (auth AuthPacket.CONTINUE 9)
+    expect-equals ReasonCode.NOT-AUTHORIZED (peer.receive as DisconnectPacket).reason-code
+
+    // The method can't change, and other packets are not allowed.
+    [auth AuthPacket.CONTINUE 8 --method="other", PingReqPacket].do: | packet/Packet |
+      peer = start.call 4
+      peer.receive
+      peer.send packet
+      expect-equals ReasonCode.PROTOCOL-ERROR (peer.receive as ConnAckPacket).return-code
+      expect-null peer.receive
+
+    // Nobody can connect without the authentication.
+    peer = request listener "y"
+    expect-equals ReasonCode.NOT-AUTHORIZED (peer.receive as ConnAckPacket).return-code
+    old := Peer
+    listener.add old.client-link
+    old.send
+        ConnectPacket "old" --clean-session --username=null --password=null --keep-alive=Duration.ZERO
+            --last-will=null
+    expect-equals ConnAckPacket.NOT-AUTHORIZED (old.receive as ConnAckPacket).return-code
 
 old-broker-refuses-mqtt-5:
   listener := MemoryListener
@@ -307,4 +492,9 @@ main:
     wills-are-delayed
     clients-learn-why-they-are-disconnected
     refused-clients-get-a-reason
+    shared-subscriptions-take-turns
+    shared-messages-prefer-connected-clients
+    shared-messages-survive-their-session
+    topic-aliases
+    authentication-exchange
     old-broker-refuses-mqtt-5

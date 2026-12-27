@@ -71,6 +71,7 @@ class Properties:
 
   static MESSAGE_ ::= [WILL, PublishPacket.TYPE]
   static HANDSHAKE_ ::= [ConnectPacket.TYPE, ConnAckPacket.TYPE]
+  static AUTHENTICATION_ ::= [ConnectPacket.TYPE, ConnAckPacket.TYPE, AuthPacket.TYPE]
   static CONNACK_ ::= [ConnAckPacket.TYPE]
 
   /** The representation of each property, and the packets that can have it. */
@@ -84,8 +85,8 @@ class Properties:
     SESSION-EXPIRY: [UINT32_, [ConnectPacket.TYPE, ConnAckPacket.TYPE, DisconnectPacket.TYPE]],
     ASSIGNED-CLIENT-ID: [STRING_, CONNACK_],
     SERVER-KEEP-ALIVE: [UINT16_, CONNACK_],
-    AUTHENTICATION-METHOD: [STRING_, HANDSHAKE_],
-    AUTHENTICATION-DATA: [BINARY_, HANDSHAKE_],
+    AUTHENTICATION-METHOD: [STRING_, AUTHENTICATION_],
+    AUTHENTICATION-DATA: [BINARY_, AUTHENTICATION_],
     REQUEST-PROBLEM-INFORMATION: [BYTE_, [ConnectPacket.TYPE]],
     WILL-DELAY: [UINT32_, [WILL]],
     REQUEST-RESPONSE-INFORMATION: [BYTE_, [ConnectPacket.TYPE]],
@@ -93,7 +94,7 @@ class Properties:
     SERVER-REFERENCE: [STRING_, [ConnAckPacket.TYPE, DisconnectPacket.TYPE]],
     REASON-STRING: [STRING_, [ConnAckPacket.TYPE, PubAckPacket.TYPE, PubRecPacket.TYPE,
         PubRelPacket.TYPE, PubCompPacket.TYPE, SubAckPacket.TYPE, UnsubAckPacket.TYPE,
-        DisconnectPacket.TYPE]],
+        DisconnectPacket.TYPE, AuthPacket.TYPE]],
     RECEIVE-MAXIMUM: [UINT16_, HANDSHAKE_],
     TOPIC-ALIAS-MAXIMUM: [UINT16_, HANDSHAKE_],
     TOPIC-ALIAS: [UINT16_, [PublishPacket.TYPE]],
@@ -267,7 +268,8 @@ class Properties:
     else if representation == BINARY_:
       if value.size > 0xffff: throw "property $id too long"
     if id == RESPONSE-TOPIC: validate-topic value
-    if id == RECEIVE-MAXIMUM or id == MAXIMUM-PACKET-SIZE or id == SUBSCRIPTION-ID or id == TOPIC-ALIAS:
+    // An invalid topic alias has its own reason code, and isn't handled here.
+    if id == RECEIVE-MAXIMUM or id == MAXIMUM-PACKET-SIZE or id == SUBSCRIPTION-ID:
       if value == 0: throw "property $id is zero"
 
   stringify -> string: return "$values_"

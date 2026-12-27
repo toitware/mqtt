@@ -99,8 +99,21 @@ Two rules keep the code for MQTT 5 out of programs that don't need it:
   create a `Properties` object. The compiler then drops the whole class.
 - The shared code must not use `reason.toit`, `wire_v5.toit`, or the MQTT 5 libraries.
 
+Some state of the broker only exists for MQTT 5, like the groups in `SharedSubscriptions`.
+The `BrokerState_` has a field for it, which is null in a broker for MQTT 3.1.1.
+
 `tests/tree-shaking.toit` compiles MQTT 3.1.1 programs, and fails if they contain a method
 of these files.
 
 An operation that waits for the broker's receive maximum stays with the owner, in order.
 After a reconnect, the owner sends the pending operations again under the same limit.
+
+Topic aliases belong to one connection, and only the codec knows them. Everybody else sees
+packets with complete topics. In the client only the owner encodes messages, and in the broker
+only the writer of the connection. So the messages are written in the order in which the
+codec assigned the aliases.
+
+A message for a shared subscription belongs to the session that was chosen for it. If this
+session ends before the client has acknowledged the message, then another session of the
+group gets it. The exception are messages with QoS 2 that were already sent, since the client
+might have handled them.

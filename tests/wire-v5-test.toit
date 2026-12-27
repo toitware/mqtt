@@ -9,6 +9,7 @@ import mqtt.last-will show LastWill
 import mqtt.packets show *
 import mqtt.properties show *
 import mqtt.reason show *
+import mqtt.topic-aliases show *
 import mqtt.topic-qos show *
 import mqtt.wire show *
 import mqtt.wire-v5 show *
@@ -65,6 +66,13 @@ test-encodings:
   check-encoding #[0xa2, 6, 0, 1, 0, 0, 1, 'f'] (UnsubscribePacket ["f"] --packet-id=1)
   check-encoding #[0xb0, 4, 0, 1, 0, 0x11] (UnsubAckPacket --packet-id=1 --reason-codes=[0x11])
   check-encoding #[0xe0, 0] DisconnectPacket
+  check-encoding #[0xf0, 0] (AuthPacket --reason-code=0 --properties=Properties)
+  check-encoding #[0xf0, 10, 0x18, 8, 0x15, 0, 1, 'm', 0x16, 0, 1, 7]
+      AuthPacket --reason-code=AuthPacket.CONTINUE
+          --properties=(Properties.from-map {
+            Properties.AUTHENTICATION-METHOD: "m",
+            Properties.AUTHENTICATION-DATA: #[7],
+          })
   check-encoding #[0xe0, 2, 0x8e, 0] (DisconnectPacket --reason-code=0x8e)
 
 test-short-forms:
@@ -96,7 +104,9 @@ test-malformed:
     #[0x60, 2, 0, 1],                               // PUBREL without its flag.
     #[0x82, 7, 0, 1, 0, 0, 1, 'f', 0x41],           // Reserved option.
     #[0xb0, 3, 0, 1, 0],                            // No reason code.
-    #[0xf0, 0],                                     // AUTH isn't supported.
+    #[0xf0, 1, 0x01],                               // Not a reason code of AUTH.
+    #[0xf0, 5, 0x18, 3, 0x21, 0, 1],                // Property of a different packet.
+    #[0x30, 3, 0, 0, 0],                            // No topic.
   ].do: | bytes/ByteArray |
     expect (catch: decode bytes) is ProtocolError
 
@@ -150,9 +160,52 @@ test-limits:
   // The limit is the one of the peer.
   expect (small.read (io.Reader (wire.encode packet))) is PublishPacket
 
+test-topic-aliases:
+  new-wire := : | incoming/int outgoing/int |
+    result := WireV5 --max-packet-size=100 --max-outgoing-size=30
+    result.aliases = TopicAliases --max-incoming=incoming --max-topic-size=20
+    result.aliases.max-outgoing = outgoing
+    result
+  sender/WireV5 := new-wire.call 0 2
+  receiver/WireV5 := new-wire.call 2 0
+  publish := : | topic/string payload/ByteArray |
+    PublishPacket topic payload --qos=0 --retain=false --packet-id=null
+  // Returns the size of the packet.
+  exchange := : | topic/string payload/ByteArray |
+    bytes := sender.encode (publish.call topic payload)
+    received := receiver.read (io.Reader bytes)
+    expect-equals topic (received as PublishPacket).topic
+    expect-equals payload (received as PublishPacket).payload
+    expect-null received.properties[Properties.TOPIC-ALIAS]
+    bytes.size
+  // There is only room for the message without the alias. The topic must not get one.
+  expect-equals 30 (exchange.call "sensors/a" (ByteArray 16))
+  expect-equals 19 (exchange.call "sensors/a" #[1, 2])
+  expect-equals 10 (exchange.call "sensors/a" #[1, 2])
+  // An alias would not make this one smaller.
+  expect-equals 8 (exchange.call "s" #[1, 2])
+  expect-equals 19 (exchange.call "sensors/b" #[1, 2])
+  // There are only two aliases.
+  2.repeat: expect-equals 16 (exchange.call "sensors/c" #[1, 2])
+  expect-equals 10 (exchange.call "sensors/a" #[1, 2])
+
+  check := : | expected/int bytes/ByteArray |
+    receiver = new-wire.call 2 0
+    failure := catch: receiver.read (io.Reader bytes)
+    expect-equals expected (ReasonCode.from-failure failure)
+  // Unknown, zero, and too large.
+  check.call ReasonCode.PROTOCOL-ERROR #[0x30, 6, 0, 0, 3, 0x23, 0, 1]
+  check.call ReasonCode.TOPIC-ALIAS-INVALID #[0x30, 6, 0, 0, 3, 0x23, 0, 3]
+  check.call ReasonCode.TOPIC-ALIAS-INVALID #[0x30, 6, 0, 0, 3, 0x23, 0, 0]
+  // An alias isn't a way around the checks of a topic.
+  check.call ReasonCode.PROTOCOL-ERROR #[0x30, 7, 0, 1, '#', 3, 0x23, 0, 1]
+  long := #[0x30, 27, 0, 21] + (ByteArray 21: 'a') + #[3, 0x23, 0, 1]
+  expect (catch: receiver.read (io.Reader long)) is CapacityError
+
 main:
   test-encodings
   test-short-forms
   test-malformed
   test-properties
   test-limits
+  test-topic-aliases

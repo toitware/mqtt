@@ -8,6 +8,7 @@ import .link
 import .packets
 import .payload-store
 import .properties
+import .shared-subscriptions
 import .topic-qos
 import .topics
 
@@ -73,17 +74,21 @@ class Delivery_:
   retain/bool
   /** The MQTT 5 identifiers of the subscriptions that match the message. */
   subscription-ids/List
+  /** The complete filter, if the message is for a shared subscription. */
+  share/string?
   id/int? := null
   /** Whether the client owns a message with QoS 2. It isn't in the store anymore. */
   is-released/bool := false
   sent-generation/int := -1
-  constructor .message .qos --.retain --.subscription-ids:
+  constructor .message .qos --.retain --.subscription-ids --.share=null:
 
 class Subscription_:
   entry/TopicQos
   /** The MQTT 5 identifier that the client chose for this subscription. */
   id/int?
-  constructor .entry .id:
+  /** Whether other sessions also receive messages for it. See $SharedSubscriptions. */
+  is-shared/bool
+  constructor .entry .id --.is-shared:
 
   qos -> int: return entry.max-qos
 
@@ -143,6 +148,8 @@ All versions of the protocol share this state, and can exchange messages. A clie
 monitor BrokerState_:
   limits_/BrokerLimits
   pool_/PayloadPool_
+  /** Null if the broker doesn't support shared subscriptions, which only exist in MQTT 5. */
+  shared_/SharedSubscriptions?
   sessions_/Map := {:}
   /** The $StoredMessage_ for each topic that has a retained message. */
   retained_/Map := {:}
@@ -150,7 +157,7 @@ monitor BrokerState_:
   anonymous_/int := 0
   dropped-wills/int := 0
   closed_/bool := false
-  constructor .limits_ store/PayloadStore:
+  constructor .limits_ store/PayloadStore .shared_=null:
     pool_ = PayloadPool_ store limits_.payload-bytes
 
   /**
@@ -302,6 +309,12 @@ monitor BrokerState_:
       if not delivery or (delivery.qos == 0 and not session.connection): continue.do
       check-deliveries_ session 1
       recipients.add [session, delivery]
+    if shared_:
+      shared_.add-recipients message recipients: | session/BrokerSession_ |
+        // The session might already receive this message for another subscription.
+        added := 0
+        recipients.do: if identical it[0] session: added++
+        session.deliveries.size + added < limits_.queued-per-session
     if delivery-count_ + recipients.size > limits_.deliveries: throw (CapacityError "deliveries")
     old/StoredMessage_? := message.retain ? (retained_.get message.topic) : null
     keep := message.retain and message.payload-size > 0
@@ -322,6 +335,7 @@ monitor BrokerState_:
     retain := false
     ids := []
     session.subscriptions.do --values: | subscription/Subscription_ |
+      if subscription.is-shared: continue.do
       if not matches subscription.entry.topic message.topic: continue.do
       if is-publisher and subscription.entry.no-local: continue.do
       qos = max qos (min message.qos subscription.qos)
@@ -338,7 +352,8 @@ monitor BrokerState_:
     check-current_ session generation
     id := packet.properties ? packet.properties[Properties.SUBSCRIPTION-ID] : null
     return packet.topics.map: | entry/TopicQos |
-      subscription := Subscription_ entry id
+      is-shared := shared_ and packet.properties != null and shared_.is-shared entry.topic
+      subscription := Subscription_ entry id --is-shared=(is-shared == true)
       failure := catch: subscribe_ session subscription now
       if failure and failure is not CapacityError: throw failure
       failure ? SubAckPacket.FAILED-SUBSCRIPTION-QOS : subscription.qos
@@ -354,7 +369,7 @@ monitor BrokerState_:
       if size > limits_.filter-bytes: throw (CapacityError "subscription bytes")
     handling := subscription.entry.retain-handling
     retained := []
-    if handling == 0 or (handling == 1 and is-new):
+    if not subscription.is-shared and (handling == 0 or (handling == 1 and is-new)):
       retained = retained_.values.filter: | message/StoredMessage_ |
         (matches filter message.topic) and not message.is-expired now
     check-deliveries_ session retained.size
@@ -364,6 +379,13 @@ monitor BrokerState_:
       add-delivery_ session
           Delivery_ message (min subscription.qos message.qos) --retain --subscription-ids=ids
     session.subscriptions[filter] = subscription
+    if subscription.is-shared:
+      defer: | is-exception _ |
+        if is-exception: session.subscriptions.remove filter
+      shared_.add session filter
+    else if shared_:
+      // The client might have used MQTT 5 before.
+      shared_.remove session filter
 
   /** Returns the reason codes for MQTT 5 clients. */
   unsubscribe session/BrokerSession_ generation/int packet/UnsubscribePacket -> List:
@@ -371,6 +393,7 @@ monitor BrokerState_:
     return packet.topics.map: | filter/string |
       existed := session.subscriptions.contains filter
       session.subscriptions.remove filter
+      if shared_: shared_.remove session filter
       existed ? 0 : 0x11  // "No subscription existed".
 
   /**
@@ -456,8 +479,19 @@ monitor BrokerState_:
     delivery-count_--
 
   discard_ session/BrokerSession_:
-    session.deliveries.copy.do: remove-delivery_ session it
+    if shared_: session.subscriptions.do --keys: shared_.remove session it
+    session.deliveries.copy.do: | delivery/Delivery_ |
+      // The session must go away, even if there isn't enough memory to save its messages.
+      if shared_ and delivery.share: catch: reassign_ delivery
+      remove-delivery_ session delivery
     sessions_.remove session.id
+
+  /** Gives a shared message to another session, if there is one. */
+  reassign_ delivery/Delivery_ -> none:
+    heir := shared_.reassign delivery: it.deliveries.size < limits_.queued-per-session
+    if not heir: return
+    add-delivery_ heir[0] heir[1]
+    pool_.retain delivery.message.key
 
   expire_ now/int:
     sessions_.values.do: | session/BrokerSession_ |

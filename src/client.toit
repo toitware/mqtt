@@ -262,6 +262,10 @@ class Client:
     if code != 0: throw (MqttError "CONNECTION_REFUSED" --cause=code)
     return options_.keep-alive
 
+  /** Returns the answer to a $packet that the broker sent instead of CONNACK. */
+  answer-handshake_ packet/Packet -> Packet:
+    throw (ProtocolError "expected CONNACK")
+
   /** Returns how many publishes the broker accepts before it has acknowledged the first one. */
   receive-maximum_ -> int: return 0xffff
 
@@ -358,13 +362,15 @@ class Client:
       with-timeout timeout_:
         connection.write request
         response = connection.read
+        while response and response is not ConnAckPacket:
+          connection.write (answer-handshake_ response)
+          response = connection.read
     if failure:
       if failure is MqttError: throw failure
       throw (ConnectionError "HANDSHAKE_FAILED" failure)
     // The broker may close the connection without an answer, for example while it
     // restarts. That's not a protocol error, and is worth another attempt.
     if not response: throw (ConnectionError "CONNECTION_CLOSED" null)
-    if response is not ConnAckPacket: throw (ProtocolError "expected CONNACK")
     return response as ConnAckPacket
 
   /** The main loop of the owner while there is a connection. Returns when the client is closed. */
