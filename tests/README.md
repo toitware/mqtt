@@ -21,6 +21,7 @@ Each named function describes a behavior. Files group behaviors by boundary:
   exhaustion, authentication, delayed acknowledgments, missing PINGRESP.
 - `backpressure-test`: slow, stuck, canceled, and several consumers, bounded inboxes,
   closing and losing the connection while the reader is paused, default limits.
+- `stalled-consumer-test`: consumers that take no messages for several keep-alive intervals.
 - `broker-test`: offline capacity, retained ownership, malformed clients, expiry,
   wills, connection/subscription limits, connection replacement.
 - `file-store-test`: real files, cache eviction, corruption, failed writes, quotas,

@@ -89,6 +89,45 @@ slow-consumer-with-mosquitto:
       pipe.kill_ process.pid 15
       process.wait
 
+stalled-consumer-with-mosquitto:
+  network := net.open
+  reservation := network.tcp-listen 0
+  port := reservation.local-address.port
+  reservation.close
+  network.close
+  process := pipe.fork --use-path "mosquitto" ["mosquitto", "-p", "$port"]
+  new-client := : | id/string keep-alive/Duration |
+    mqtt.Client --connector=(mqtt.TcpConnector --host="127.0.0.1" --port=port)
+        --options=(mqtt.SessionOptions --client-id=id --keep-alive=keep-alive)
+        --retry=(mqtt.RetryPolicy --initial-delay=(Duration --ms=20) --maximum-delay=(Duration --ms=100))
+  publisher/mqtt.Client := new-client.call "publisher" (Duration --s=60)
+  consumer/mqtt.Client := new-client.call "consumer" (Duration --s=1)
+  publisher.start
+  consumer.start
+  try:
+    with-timeout --ms=10_000:
+      (consumer.subscribe "stalled").wait
+      80.repeat: (publisher.publish "stalled" #[it]).wait
+      seen := {}
+      // The first message takes several keep-alive intervals.
+      seen.add consumer.receive.payload[0]
+      sleep --ms=3_500
+      expect-equals "stalled" consumer.connection-state
+      while seen.size < 80:
+        received := consumer.receive.payload[0]
+        // QoS 1 messages can arrive twice, but the new ones must be in order.
+        if not seen.contains received: expect-equals seen.size received
+        seen.add received
+      expect-equals "online" consumer.connection-state
+      (consumer.publish "stalled/done" #[]).wait
+  finally:
+    critical-do:
+      [publisher, consumer].do: | client/mqtt.Client |
+        client.close --force
+        catch: client.wait-closed
+      pipe.kill_ process.pid 15
+      process.wait
+
 broker-with-mosquitto-clients:
   network := net.open
   socket := network.tcp-listen 0
@@ -111,4 +150,5 @@ broker-with-mosquitto-clients:
 main:
   client-with-mosquitto
   slow-consumer-with-mosquitto
+  stalled-consumer-with-mosquitto
   broker-with-mosquitto-clients

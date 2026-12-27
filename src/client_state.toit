@@ -73,7 +73,8 @@ monitor ClientState_:
   paused/bool := false
   /** When the reader last received a packet, or the application made room for a paused reader. */
   last-progress/int := 0
-  stalled_/bool := false
+  /** Why nobody may wait for the broker, if the client itself waits for the application. */
+  stall_/ConnectionError? := null
   stopping/bool := false
   terminal_/bool := false
   failure_/any := null
@@ -88,13 +89,18 @@ monitor ClientState_:
 
   submit bytes/int [create] -> Receipt:
     if bytes > max-bytes_: throw (CapacityError "outgoing bytes")
-    await: stopping or (active_.size < max-operations_ and bytes_ + bytes <= max-bytes_)
+    await: stopping or stall_ or (can-submit_ bytes)
     check-open_
+    if not can-submit_ bytes: throw stall_
     operation/Operation_ := create.call
+    if stall_: operation.receipt.interrupt stall_
     active_.add operation
     bytes_ += bytes
     events_.add operation
     return operation.receipt
+
+  can-submit_ bytes/int -> bool:
+    return active_.size < max-operations_ and bytes_ + bytes <= max-bytes_
 
   /** Accepts the packets of a new connection. Returns its generation. */
   connect -> int:
@@ -174,21 +180,30 @@ monitor ClientState_:
       message/Message := incoming_.remove-first
       incoming-count_--
       incoming-bytes_ -= message.topic.size + message.payload.size
-      stalled_ = false
       if paused: last-progress = Time.monotonic-us
       return message
     if failure_: throw failure_
     return null
 
   /**
-  Remembers that a connection was given up because the application takes no messages.
+  Waits until the application has taken all messages from the inbox, or the client is stopping.
 
-  Returns whether that already happened since the application last took a message.
+  The application might be waiting for an operation instead, but nothing completes while there
+    is no connection. Therefore, everything that waits throws the $failure. The operations
+    stay pending.
   */
-  record-stall -> bool:
-    result := stalled_
-    stalled_ = true
-    return result
+  wait-for-consumer failure/ConnectionError -> none:
+    if stopping: return
+    status = "stalled"
+    stall_ = failure
+    active_.do: it.receipt.interrupt failure
+    // With less, a new connection could get stuck immediately. The message that didn't fit
+    // might need the whole inbox.
+    await: stopping or incoming_.is-empty
+    if stopping: return
+    status = "reconnecting"
+    stall_ = null
+    active_.do: it.receipt.interrupt null
 
   begin-attempt:
     if not stopping: status = "connecting"

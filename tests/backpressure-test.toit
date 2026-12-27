@@ -299,40 +299,6 @@ slow-consumer-keeps-the-connection:
   client.close --force
   client.wait-closed
 
-// The application waits for an acknowledgment that is behind unread messages.
-stuck-consumer-gets-an-error:
-  peers := List 2: Peer
-  client := new-reconnecting-client peers --max-incoming=1 --keep-alive=(Duration --s=1)
-  client.start
-  result := monitor.Latch
-  task::
-    client.receive
-    receipt := client.publish "y" #[9]
-    result.set (catch: receipt.wait)
-  // Something else is still sent, so the client doesn't need to send any pings.
-  task --background::
-    catch:
-      while true:
-        client.publish "z" #[] --qos=0
-        sleep --ms=200
-  peers.do: | peer/Peer |
-    peer.accept --session-present
-    3.repeat: peer.send (message it + 1 --qos=0)
-    while packet := peer.receive:
-      if packet is PublishPacket and (packet as PublishPacket).qos == 1:
-        peer.send (PubAckPacket --packet-id=(packet as PublishPacket).packet-id)
-    if peer == peers.first:
-      // The first time, the client only connects again.
-      failure := client.last-connection-error
-      expect failure is mqtt.ConnectionError
-      expect-equals "CONSUMER_STALLED" failure.kind
-      expect-not result.has-value
-  failure := result.get
-  expect failure is mqtt.CapacityError
-  expect-identical failure (catch: client.wait-closed)
-  expect-equals #[2] client.receive.payload
-  expect-identical failure (catch: client.receive)
-
 default-limits-fit-together:
   options := mqtt.SessionOptions --client-id="test" --keep-alive=Duration.ZERO
   // By default, a single number is enough to allow larger messages.
@@ -380,4 +346,3 @@ main:
     several-consumers
     default-limits-fit-together
     slow-consumer-keeps-the-connection
-    stuck-consumer-gets-an-error

@@ -34,7 +34,8 @@ an application-processing acknowledgement. If the inbox is full, the client stop
 reading from the connection, and doesn't acknowledge further messages, until the
 application receives one. Don't wait for the receipt of a QoS 1 publish or of a
 subscription in the task that receives, since the acknowledgement can be behind
-messages that only this task can take.
+messages that only this task can take. After a keep-alive interval, such a wait throws
+`CONSUMER_STALLED`, and the client is offline until the inbox is empty.
 
 A packet can have at most 8 KB by default. Use `--max-packet-size` for larger ones.
 

@@ -24,6 +24,8 @@ Start creates the owner task. Observe terminal failure through wait-closed, an
   operations pending. Application code never runs on the protocol reader.
 */
 class Client:
+  static CONSUMER-STALLED_ ::= "CONSUMER_STALLED"
+
   connector_/Connector
   options_/SessionOptions
   retry_/RetryPolicy
@@ -92,7 +94,13 @@ class Client:
     // Reject invalid CONNECT options before starting any background work.
     wire_.encode connect-packet_
 
-  /** The current lifecycle state: created, connecting, online, reconnecting, closing, closed, or failed. */
+  /**
+  The current lifecycle state: created, connecting, online, reconnecting, stalled, closing,
+    closed, or failed.
+
+  In the state "stalled" there is no connection, and the client waits for the application to
+    call $receive.
+  */
   connection-state -> string:
     return state_.status
 
@@ -106,7 +114,12 @@ class Client:
     started_ = true
     owner_ = task --background:: run_
 
-  /** Waits for an online connection, or throws if the client stops. */
+  /**
+  Waits for an online connection, or throws if the client stops.
+
+  Don't call this method in the task that receives. If the client is stalled, then it only
+    connects again after that task has emptied the inbox. See $receive.
+  */
   wait-connected -> none:
     check-started_
     state_.wait-online
@@ -132,7 +145,8 @@ class Client:
       owner_.cancel
 
   /**
-  Accepts a publish, blocking only for bounded admission capacity.
+  Accepts a publish, blocking only for bounded admission capacity. Throws instead of
+    blocking if the client is stalled; see $receive.
 
   The payload is copied on admission. For QoS 1 the returned receipt completes
     on PUBACK; for QoS 0 it completes after the write. Reconnection may duplicate
@@ -192,13 +206,23 @@ class Client:
     another task waits for the receipt.
 
   If the application doesn't take any message from a full inbox for a whole keep-alive
-    interval, then the client closes the connection, reports CONSUMER_STALLED as
-    $last-connection-error, and connects again. If the application also takes no message
-    during the next connection that gets stuck, then the client fails with a $CapacityError.
-    All receipts, and all blocked calls, throw this error. Without keep-alive
-    ($SessionOptions.keep-alive is zero) the client waits forever.
-  Messages that the broker doesn't store for this client, like those with QoS 0, are lost
-    when the connection is closed.
+    interval, then the client is stalled: it closes the connection, reports CONSUMER_STALLED
+    as $last-connection-error, and connects again when the application has taken all
+    messages from the inbox. This doesn't count as an attempt of the $RetryPolicy, but a
+    policy without any attempts ends the client.
+  While the client is stalled, $Receipt.wait throws a $ConnectionError of the kind
+    CONSUMER_STALLED, and so do $publish, $subscribe, and $unsubscribe if too many operations
+    are pending. So a task that waits for a receipt instead of receiving can continue. All
+    accepted operations stay pending, and are sent (again) on the next connection. There is
+    no need to repeat them.
+  Without keep-alive ($SessionOptions.keep-alive is zero) the client never closes the
+    connection because of the application, and such a task waits forever.
+
+  The broker publishes the last will when a stalled client disconnects. Messages that the
+    broker doesn't store for this client are lost: those with QoS 0, and all of them if
+    $SessionOptions.clean-session is true. Then the client also subscribes again, and gets
+    retained messages from the start. Use a session that isn't clean if processing the
+    messages of a full inbox can take longer than the keep-alive interval.
 
   Several tasks can receive at the same time. Each message goes to one of them.
   */
@@ -232,10 +256,16 @@ class Client:
           attempt = 0
         connected-since_ = null
         state_.record-failure failure
-        delay := retry_.delay failure attempt++
+        is-stall := failure is ConnectionError and failure.kind == CONSUMER-STALLED_
+        // The connection was fine. Neither the stall nor the time until the application
+        // continues may use up the attempts.
+        if is-stall: attempt = 0
+        delay := retry_.delay failure attempt
         if delay == null:
           terminal = failure
           break
+        if is-stall: state_.wait-for-consumer failure
+        else: attempt++
         sleep delay
     finally:
       // Also runs when close cancels a connecting or sleeping owner.
@@ -275,12 +305,7 @@ class Client:
       while not state_.stopping:
         keepalive.read state_.last-progress
         if state_.paused and keepalive.is-stalled Time.monotonic-us:
-          stalled := CapacityError "incoming messages"
-          // If this already happened, and the application still hasn't taken a message, then
-          // it probably waits for an operation whose acknowledgment is behind the unread
-          // messages. Another connection would not help. This error ends the lifetime.
-          if state_.record-stall: throw stalled
-          throw (ConnectionError "CONSUMER_STALLED" stalled)
+          throw (ConnectionError CONSUMER-STALLED_ (CapacityError "incoming messages"))
         if keepalive.ping-expired Time.monotonic-us:
           throw (ConnectionError "PING_TIMEOUT" null)
         if keepalive.ping-due Time.monotonic-us:

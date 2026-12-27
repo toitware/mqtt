@@ -38,10 +38,14 @@ all packets of the old connection that weren't handled yet, and the broker sends
 
 A paused reader can't see a PINGRESP. Therefore any packet counts as a sign of life, and
 so does the application taking a message. If neither happens for a keep-alive interval
-while the reader is paused, then the consumer is stuck. The first time, this is a
-connection failure like a missing PINGRESP. If the application hasn't taken a message by
-the time that a later connection is stuck as well, then the failure is terminal. That
-wakes a consumer that waits for an acknowledgement behind the unread messages.
+while the reader is paused, then the consumer is stalled. The owner closes the connection,
+and waits until the inbox is empty before it connects again. With less room, the next
+connection could get stuck immediately. The number of retries isn't touched, since the
+connection was fine. A consumer that never continues costs nothing but its full queues.
+
+The consumer might be waiting for an acknowledgement behind the unread messages. So all
+receipts are interrupted as long as the client is stalled: `wait` throws, but the operation
+stays pending and is replayed on the next connection. Admission throws instead of blocking.
 
 A connection failure is an event; an operation failure is a result. Retriable
 connection failures preserve accepted QoS 1 work. Invalid arguments fail the

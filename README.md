@@ -44,9 +44,16 @@ inbox is full, the client stops reading from the connection, and the broker has 
 keep the remaining messages. A QoS 1 message is acknowledged once it is in the inbox.
 While the client isn't reading, it also doesn't see acknowledgments that are behind
 the unread messages. A task that waits for such an acknowledgment instead of calling
-`receive` is stuck. Wait in a different task, or don't wait. If the application takes
-no message from a full inbox for a whole keep-alive interval, then the client connects
-again. If that doesn't help either, then it fails with a `CapacityError`.
+`receive` is stuck. Wait in a different task, or don't wait.
+
+If the application takes no message from a full inbox for a whole keep-alive interval,
+then the client closes the connection, and `connection-state` is `stalled`. It connects
+again when the application has taken all messages from the inbox. Until then, `wait` on
+a receipt throws a `ConnectionError` of the kind `CONSUMER_STALLED`, and so does
+`publish` if too many operations are pending. The accepted operations stay pending, so
+don't repeat them. A handler may be slow (for example, because it installs an update),
+but if the inbox can fill up in that time, use a session that isn't clean: then the broker
+keeps the QoS 1 messages.
 
 By default, a packet has at most 8 KB. The pending operations and the inbox are limited
 to 8 KB each. This leaves enough memory for TLS on an ESP32. `--max-packet-size` increases
