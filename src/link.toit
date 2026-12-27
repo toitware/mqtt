@@ -69,9 +69,11 @@ class TcpConnector implements Connector:
       return result
     finally:
       if not success:
-        critical-do:
-          if socket: catch: socket.close
-          if network: catch: network.close
+        // Closing the network is an RPC. If the attempt ran into a timeout, then it
+        // would be aborted, and the network would never be released.
+        critical-do --no-respect-deadline:
+          if socket: retry-out-of-memory_: socket.close
+          if network: retry-out-of-memory_: network.close
 
 /** Adapts a socket, optionally taking ownership of its network interface. */
 class SocketLink implements Link:
@@ -86,8 +88,8 @@ class SocketLink implements Link:
   close -> none:
     if closed_: return
     closed_ = true
-    catch: socket_.close
-    if network_: catch: network_.close
+    retry-out-of-memory_: socket_.close
+    if network_: retry-out-of-memory_: network_.close
 
 /** Adapts a listening socket; its network interface remains owned by the caller. */
 class TcpListener implements Listener:
@@ -116,8 +118,13 @@ class LinkWriter_ extends io.Writer:
   link_/Link
   constructor .link_:
   try-write_ data/io.Data from/int to/int -> int:
-    bytes := ByteArray (to - from)
-    data.write-to-byte-array bytes --at=0 from to
+    bytes/ByteArray := ?
+    if data is ByteArray:
+      // Don't copy the rest of the data after every partial write.
+      bytes = (data as ByteArray)[from..to]
+    else:
+      bytes = ByteArray (to - from)
+      data.write-to-byte-array bytes --at=0 from to
     count := link_.write bytes
     if count <= 0 or count > bytes.size: throw "INVALID_WRITE_PROGRESS"
     return count

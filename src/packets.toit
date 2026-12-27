@@ -16,16 +16,8 @@ abstract class Packet:
 
   constructor .type --.flags=0:
 
-  static decode-frame_ reader/io.Reader -> Packet?:
-    if not reader.try-ensure-buffered 1: return null
-    byte1 := reader.read-byte
-    kind := byte1 >> 4
-    flags := byte1 & 0xf
-    size := 0
-    for i := 0; i < 4; i++:
-      byte := reader.read-byte
-      size |= (byte & 0x7f) << (i * 7)
-      if byte & 0x80 == 0: break
+  /** Decodes the $size bytes that follow the fixed header. */
+  static decode-body_ reader/io.Reader --kind/int --flags/int --size/int -> Packet:
     if kind == ConnectPacket.TYPE:
       return ConnectPacket.deserialize_ reader
     if kind == ConnAckPacket.TYPE:
