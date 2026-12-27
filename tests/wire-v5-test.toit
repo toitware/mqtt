@@ -9,10 +9,10 @@ import mqtt.last-will show LastWill
 import mqtt.packets show *
 import mqtt.properties show *
 import mqtt.reason show *
-import mqtt.topic-aliases show *
+import mqtt.topic-aliases_ show *
 import mqtt.topic-qos show *
-import mqtt.wire show *
-import mqtt.wire-v5 show *
+import mqtt.wire_ show *
+import mqtt.wire-v5_ show *
 
 wire ::= WireV5 --max-packet-size=1024
 

@@ -9,7 +9,7 @@ import net.tcp
 import tls
 import .errors
 import .packets
-import .wire
+import .wire_
 
 /**
 A single connection's byte stream. A closed link is never reopened.

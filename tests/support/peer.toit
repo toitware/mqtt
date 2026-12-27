@@ -6,9 +6,9 @@ import io
 import mqtt.link show *
 import mqtt.packets show *
 import mqtt.properties show Properties
-import mqtt.topic-aliases show TopicAliases
-import mqtt.wire show *
-import mqtt.wire-v5 show WireV5
+import mqtt.topic-aliases_ show TopicAliases
+import mqtt.wire_ show *
+import mqtt.wire-v5_ show WireV5
 
 /** A scripted byte stream. Tests explicitly choose every broker response. */
 monitor Pipe:

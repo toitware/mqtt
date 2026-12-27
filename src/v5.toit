@@ -20,8 +20,8 @@ import log
 import tls
 import .authentication
 import .client as v3
-import .client-state as v3
-import .completion
+import .client-state_ as v3
+import .completion_
 import .errors
 import .last-will as v3
 import .link
@@ -30,10 +30,10 @@ import .properties
 import .reason
 import .retry
 import .session-options as v3
-import .shared-subscriptions
-import .topic-aliases
+import .shared-subscriptions_
+import .topic-aliases_
 import .topic-qos
-import .wire-v5
+import .wire-v5_
 
 export Authenticator Receipt MqttError ConnectionError ProtocolError CapacityError
 export Connector Link TcpConnector TcpListener Listener RetryPolicy

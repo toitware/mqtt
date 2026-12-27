@@ -4,9 +4,9 @@
 
 import expect show *
 import mqtt
-import mqtt.completion show Completion_
+import mqtt.completion_ show Completion_
 import mqtt.packets show *
-import mqtt.wire show Wire
+import mqtt.wire_ show Wire
 import system
 import .support.peer
 

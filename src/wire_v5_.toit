@@ -3,14 +3,14 @@
 // found in the LICENSE file.
 
 import io
-import .bytes
+import .bytes_
 import .packets
 import .properties
 import .reason
-import .topic-aliases
+import .topic-aliases_
 import .topic-qos
 import .topics
-import .wire
+import .wire_
 
 /**
 A bounded MQTT 5 codec.

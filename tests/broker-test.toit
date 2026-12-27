@@ -4,13 +4,13 @@
 
 import expect show *
 import mqtt.broker show *
-import mqtt.broker-state show BrokerState_
+import mqtt.broker-state_ show BrokerState_
 import mqtt.errors show CapacityError
 import mqtt.link show PacketConnection_
 import mqtt.packets show *
 import mqtt.last-will show *
 import mqtt.topic-qos show *
-import mqtt.wire show Wire
+import mqtt.wire_ show Wire
 import .support.peer
 
 connect listener/MemoryListener id/string --clean/bool=false --will/LastWill?=null -> Peer:

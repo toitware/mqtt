@@ -5,7 +5,7 @@
 import .last-will
 import .properties
 import .topic-qos
-import .wire // For toitdoc.
+import .wire_ // For toitdoc.
 
 /**
 A control packet.

@@ -5,8 +5,8 @@
 import io
 import log
 import tls
-import .client-state
-import .completion
+import .client-state_
+import .completion_
 import .errors
 import .link
 import .packets
@@ -15,7 +15,7 @@ import .retry
 import .session-options
 import .topic-qos
 import .topics
-import .wire
+import .wire_
 
 export Message Receipt Completion_
 

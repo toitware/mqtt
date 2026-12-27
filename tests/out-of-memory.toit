@@ -8,7 +8,7 @@ import mqtt.packets show *
 import mqtt.properties show Properties
 import mqtt.topic-qos show TopicQos
 import mqtt.v5-broker show *
-import mqtt.wire-v5 show WireV5
+import mqtt.wire-v5_ show WireV5
 import system
 import .support.peer
 

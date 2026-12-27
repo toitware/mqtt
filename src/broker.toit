@@ -4,18 +4,18 @@
 
 import io
 import log
-import .broker-state
-import .completion
+import .broker-state_
+import .completion_
 import .errors
 import .link
 import .packets
 import .payload-store
 import .properties
-import .shared-subscriptions
+import .shared-subscriptions_
 import .topics
-import .wire
+import .wire_
 
-export BrokerLimits PayloadStore MemoryPayloadStore StorageError
+export BrokerLimits ConnectPacket PayloadStore MemoryPayloadStore StorageError
 export Listener Link TcpListener MqttError ConnectionError ProtocolError CapacityError
 
 monitor BrokerTasks_:

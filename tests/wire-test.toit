@@ -4,7 +4,7 @@
 
 import expect show *
 import io
-import mqtt.wire show *
+import mqtt.wire_ show *
 import mqtt.packets show *
 import mqtt.errors show *
 import mqtt.topics show *

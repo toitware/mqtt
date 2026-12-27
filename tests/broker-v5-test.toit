@@ -4,17 +4,17 @@
 
 import expect show *
 import mqtt.broker as v3
-import mqtt.broker-state show BrokerState_
+import mqtt.broker-state_ show BrokerState_
 import mqtt.last-will show LastWill
 import mqtt.packets show *
 import mqtt.link show PacketConnection_
 import mqtt.properties show *
 import mqtt.reason show *
-import mqtt.shared-subscriptions show SharedSubscriptions
+import mqtt.shared-subscriptions_ show SharedSubscriptions
 import mqtt.topic-qos show *
 import mqtt.v5-broker show *
-import mqtt.wire show Wire
-import mqtt.wire-v5 show WireV5
+import mqtt.wire_ show Wire
+import mqtt.wire-v5_ show WireV5
 import .support.peer
 
 with-broker --limits/BrokerLimits=BrokerLimits --authenticate/Lambda?=null --authentication/Map={:}

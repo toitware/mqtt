@@ -4,7 +4,7 @@
 
 import expect show *
 import monitor
-import mqtt.completion show *
+import mqtt.completion_ show *
 import mqtt.errors show *
 import mqtt.retry show *
 

@@ -9,7 +9,7 @@ import .link
 import .packets
 import .payload-store
 import .properties
-import .shared-subscriptions
+import .shared-subscriptions_
 import .topic-qos
 import .topics
 

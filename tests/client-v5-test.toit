@@ -7,8 +7,8 @@ import mqtt.packets show *
 import mqtt.topic-qos show TopicQos
 import mqtt.v5 as mqtt
 import mqtt.v5 show Properties ReasonCode ReasonError
-import mqtt.wire show Wire
-import mqtt.wire-v5 show WireV5
+import mqtt.wire_ show Wire
+import mqtt.wire-v5_ show WireV5
 import .support.peer
 
 /** A client, and the scripted brokers for its connections. */

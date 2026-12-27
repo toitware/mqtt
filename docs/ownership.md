@@ -84,6 +84,12 @@ identifiers they remember. The broker releases a payload after the PUBREC.
 
 None of this survives a restart of the program.
 
+## Libraries
+
+Libraries whose name ends with an underscore, like `wire_`, are internal, and can change at any
+time. Programs only need `mqtt`, `mqtt.v5`, `mqtt.broker`, `mqtt.v5-broker`,
+`mqtt.file-payload-store`, and `mqtt.topics`.
+
 ## Protocol versions
 
 Everything above is the same for MQTT 3.1.1 and MQTT 5. Packets are plain data. A `Wire`
@@ -97,7 +103,7 @@ Two rules keep the code for MQTT 5 out of programs that don't need it:
 - The `properties` of a packet are null for MQTT 3.1.1, and never null in a packet that was
   read from an MQTT 5 connection. The shared code may call methods on them, but must not
   create a `Properties` object. The compiler then drops the whole class.
-- The shared code must not use `reason.toit`, `wire_v5.toit`, or the MQTT 5 libraries.
+- The shared code must not use `reason.toit`, `wire_v5_.toit`, or the MQTT 5 libraries.
 
 Some state of the broker only exists for MQTT 5, like the groups in `SharedSubscriptions`.
 The `BrokerState_` has a field for it, which is null in a broker for MQTT 3.1.1.

@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 import io
-import .bytes
+import .bytes_
 import .packets
 import .topics
 

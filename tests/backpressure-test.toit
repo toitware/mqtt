@@ -6,7 +6,7 @@ import expect show *
 import monitor
 import mqtt
 import mqtt.packets show *
-import mqtt.wire show Wire
+import mqtt.wire_ show Wire
 import .support.peer
 
 /** Fails the connection attempts after the first $peers. */

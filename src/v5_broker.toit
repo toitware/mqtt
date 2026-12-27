@@ -12,21 +12,21 @@ import io
 import log
 import .authentication
 import .broker as v3
-import .broker-state
-import .bytes
+import .broker-state_
+import .bytes_
 import .errors
 import .link
 import .packets
 import .payload-store
 import .properties
 import .reason
-import .shared-subscriptions
-import .topic-aliases
+import .shared-subscriptions_
+import .topic-aliases_
 import .topic-qos
-import .wire
-import .wire-v5
+import .wire_
+import .wire-v5_
 
-export Authentication BrokerLimits PayloadStore MemoryPayloadStore StorageError
+export Authentication BrokerLimits ConnectPacket PayloadStore MemoryPayloadStore StorageError
 export Listener Link TcpListener MqttError ConnectionError ProtocolError CapacityError
 export Properties UserProperty ReasonCode
 
