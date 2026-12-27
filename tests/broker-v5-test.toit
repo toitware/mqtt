@@ -70,7 +70,8 @@ connack-has-the-limits:
     peer := request listener "" --properties={Properties.SESSION-EXPIRY: 0xffff_ffff}
     properties := (peer.receive as ConnAckPacket).properties
     expect-equals 100 properties[Properties.SESSION-EXPIRY]
-    expect-equals 1 properties[Properties.MAXIMUM-QOS]
+    expect-null properties[Properties.MAXIMUM-QOS]
+    expect-equals 64 properties[Properties.RECEIVE-MAXIMUM]
     expect-equals 0 properties[Properties.SHARED-AVAILABLE]
     expect-equals 4096 properties[Properties.MAXIMUM-PACKET-SIZE]
     expect-not-null properties[Properties.ASSIGNED-CLIENT-ID]
@@ -127,7 +128,7 @@ subscription-options:
     peer := connect listener "x"
     // Never send retained messages, and don't send our own ones.
     options := 0b10_1100
-    expect-equals 1 (subscribe peer (TopicQos "a" --max-qos=2 --options=options))
+    expect-equals 2 (subscribe peer (TopicQos "a" --max-qos=2 --options=options))
     peer.send (PublishPacket "a" #[2] --qos=0 --retain=false --packet-id=null)
     barrier peer
     // Retain as published.
@@ -278,12 +279,6 @@ refused-clients-get-a-reason:
     expect-equals ReasonCode.NOT-AUTHORIZED (refused.call (request listener "bad"))
     expect-equals ReasonCode.BAD-AUTHENTICATION-METHOD
         refused.call (request listener "x" --properties={Properties.AUTHENTICATION-METHOD: "SCRAM"})
-    // A will with QoS 2.
-    peer := Peer --wire=(WireV5 --max-packet-size=100)
-    listener.add peer.client-link
-    peer.send-bytes
-        #[0x10, 21, 0, 4, 'M', 'Q', 'T', 'T', 5, 0x16, 0, 0, 0, 0, 1, 'c', 0, 0, 1, 'w', 0, 1, 9]
-    expect-equals ReasonCode.QOS-NOT-SUPPORTED (refused.call peer)
     connect listener "good"
   with-broker --limits=(BrokerLimits --sessions=1): | listener _ |
     connect listener "x"

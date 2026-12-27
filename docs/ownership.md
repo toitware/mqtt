@@ -73,6 +73,17 @@ choose an adapter with bounded/cancelable I/O for the target. Broker state is no
 power-loss journal. See [storage](storage.md) for the memory envelope and failure
 policy at each resource limit.
 
+## QoS 2
+
+Both ends of a QoS 2 handshake survive a reconnect. The sender's state is the packet it
+would send again: the PUBLISH, or after a PUBREC the PUBREL. The receiver remembers the
+identifiers of messages until their PUBREL, and answers a message with a known identifier
+without delivering it again. An identifier is added together with delivering the message, and
+both are undone if there isn't enough memory. The client and the broker limit how many
+identifiers they remember. The broker releases a payload after the PUBREC.
+
+None of this survives a restart of the program.
+
 ## Protocol versions
 
 Everything above is the same for MQTT 3.1.1 and MQTT 5. Packets are plain data. A `Wire`

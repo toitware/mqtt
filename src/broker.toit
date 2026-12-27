@@ -49,7 +49,7 @@ One state monitor owns sessions and payload references. Each accepted connection
 Persistent sessions survive network reconnection, but not broker restart. Expiry
   is applied on admission or explicitly with expire-sessions. All payloads are
   bounded, including retained messages and wills. Capacity exhaustion closes an
-  incoming publisher without acknowledging its QoS 1 message. Unpublishable wills
+  incoming publisher without acknowledging its message. Unpublishable wills
   increment the dropped-wills statistic.
 */
 class Broker:
@@ -111,9 +111,9 @@ class Broker:
 
   publish_ topic/string payload/ByteArray --qos/int --retain/bool --properties/Properties? -> none:
     validate-topic topic
-    if qos != 0 and qos != 1: throw "INVALID_ARGUMENT"
+    if not 0 <= qos <= 2: throw "INVALID_ARGUMENT"
     if tasks_.stopping: throw (MqttError "BROKER_CLOSED")
-    packet := PublishPacket topic payload --qos=qos --retain=retain --packet-id=(qos == 1 ? 1 : null)
+    packet := PublishPacket topic payload --qos=qos --retain=retain --packet-id=(qos > 0 ? 1 : null)
         --properties=properties
     wire_.encode packet
     failure := catch: state_.publish packet Time.monotonic-us
@@ -193,7 +193,7 @@ class Broker:
 
   Returns null to close the connection. This is the only way to tell an MQTT 3.1.1 client.
   */
-  publish-refusal_ request/ConnectPacket packet/PublishPacket failure/any -> PubAckPacket?:
+  publish-refusal_ request/ConnectPacket packet/PublishPacket failure/any -> Packet?:
     return null
 
   /** Tells the client why its connection is closed. */
@@ -265,6 +265,7 @@ class Broker:
         state_.publish-from session generation publish Time.monotonic-us
       if publish.qos == 0: return null
       if failure: return publish-refusal_ request publish failure
+      if publish.qos == 2: return PubRecPacket --packet-id=publish.packet-id
       return PubAckPacket --packet-id=publish.packet-id
     if packet is SubscribePacket:
       codes := state_.subscribe session generation (packet as SubscribePacket) Time.monotonic-us
@@ -272,9 +273,11 @@ class Broker:
     if packet is UnsubscribePacket:
       codes := state_.unsubscribe session generation (packet as UnsubscribePacket)
       return UnsubAckPacket --packet-id=packet.packet-id --reason-codes=codes
-    if packet is PubAckPacket:
-      state_.ack session generation (packet as PubAckPacket)
-      return null
+    if packet is PubRelPacket:
+      is-known := state_.release-message session generation packet.packet-id
+      return PubCompPacket --packet-id=packet.packet-id --reason-code=(is-known ? 0 : PublishResponsePacket.UNKNOWN-ID)
+    if packet is PublishResponsePacket:
+      return state_.ack session generation (packet as PublishResponsePacket)
     if packet is PingReqPacket: return PingRespPacket
     throw (ProtocolError "unexpected client packet")
 

@@ -12,7 +12,7 @@ import .topics
 import .wire
 
 /**
-A bounded MQTT 5 codec supporting QoS 0 and 1.
+A bounded MQTT 5 codec.
 
 It never accepts topic aliases. Peers may only use them if we allow it, and neither
   the client nor the broker does.
@@ -50,11 +50,17 @@ class WireV5 extends Wire:
       if (body.starts-with #[0, ConnAckPacket.UNACCEPTABLE-PROTOCOL-VERSION]) and body.remaining == 2:
         body.rest
         return ConnAckPacket --return-code=ReasonCode.UNSUPPORTED-PROTOCOL-VERSION --properties=Properties
-    if kind == PubAckPacket.TYPE:
+    if PubAckPacket.TYPE <= kind <= PubCompPacket.TYPE:
       id := body.uint16
       reason-code := body.is-empty ? 0 : body.uint8
-      return PubAckPacket --packet-id=id --reason-code=reason-code
-          --properties=(read-optional-properties_ body --kind=kind)
+      properties := read-optional-properties_ body --kind=kind
+      if kind == PubAckPacket.TYPE:
+        return PubAckPacket --packet-id=id --reason-code=reason-code --properties=properties
+      if kind == PubRecPacket.TYPE:
+        return PubRecPacket --packet-id=id --reason-code=reason-code --properties=properties
+      if kind == PubRelPacket.TYPE:
+        return PubRelPacket --packet-id=id --reason-code=reason-code --properties=properties
+      return PubCompPacket --packet-id=id --reason-code=reason-code --properties=properties
     if kind == UnsubAckPacket.TYPE:
       id := body.uint16
       properties := read-properties_ body --kind=kind
@@ -70,8 +76,8 @@ class WireV5 extends Wire:
 
   encode_ packet/Packet buffer/io.Buffer -> none:
     super packet buffer
-    if packet is PubAckPacket:
-      write-reason_ buffer packet (packet as PubAckPacket).reason-code
+    if packet is PublishResponsePacket:
+      write-reason_ buffer packet (packet as PublishResponsePacket).reason-code
     else if packet is UnsubAckPacket:
       write-properties_ buffer packet.properties --kind=packet.type
       (packet as UnsubAckPacket).reason-codes.do: buffer.write-byte it
@@ -102,12 +108,8 @@ class WireV5 extends Wire:
     super packet
 
   validate-options_ entry/TopicQos -> none:
-    // Asking for QoS 2 is fine. The broker can grant less.
-    if entry.max-qos > 2 or entry.retain-handling > 2 or entry.options & 0b1100_0000 != 0:
+    if entry.retain-handling > 2 or entry.options & 0b1100_0000 != 0:
       throw "invalid subscription options"
 
   validate-granted_ qos/int -> none:
     if qos > 2 and qos < 0x80: throw "suback reason code"
-
-  reject-qos_ reason/string -> none:
-    throw (ViolationError ReasonCode.QOS-NOT-SUPPORTED reason)

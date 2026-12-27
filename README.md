@@ -1,6 +1,6 @@
 # mqtt
 
-An MQTT 3.1.1 and MQTT 5 client and bounded embedded broker for Toit, supporting QoS 0 and 1.
+An MQTT 3.1.1 and MQTT 5 client and bounded embedded broker for Toit.
 Requires Toit v2.0.1-pre.123 or newer, for `defer`. This is a breaking API redesign;
 see [migration](docs/migration.md).
 
@@ -23,11 +23,11 @@ main:
 ```
 
 `publish`, `subscribe`, and `unsubscribe` return receipts. Admission is bounded by
-operation count and bytes. A QoS 1 publish completes on PUBACK; QoS 0 completes
-after writing. A subscription returns its granted QoS or throws on rejection.
-Payloads are copied when admitted. An accepted QoS 1 operation remains pending
-across reconnection, including an uncertain write, and may be delivered more than
-once. Timing out on `receipt.wait` does not cancel delivery.
+operation count and bytes. A publish with QoS 1 or 2 completes when the
+broker has acknowledged it completely; QoS 0 completes after writing. A subscription returns its granted QoS or throws on rejection.
+Payloads are copied when admitted. An accepted operation with QoS 1 or 2 remains
+pending across reconnection, including an uncertain write. A message with QoS 1 may be
+delivered more than once. One with QoS 2 isn't, as long as the broker keeps the session. Timing out on `receipt.wait` does not cancel delivery.
 
 `start` runs the protocol owner in the background. `wait-closed` observes the
 client's lifetime: normal close returns, terminal failure throws its stored cause.
@@ -60,7 +60,7 @@ are terminal; a broker's SERVER_UNAVAILABLE response can retry. Configure
 connection but cannot promise the socket will remain alive afterwards.
 
 The owner restores desired subscriptions when the broker loses its session and
-replays pending QoS 1 messages. Keepalive zero disables pings; otherwise a missing
+replays pending messages with QoS 1 and 2. Keepalive zero disables pings; otherwise a missing
 PINGRESP closes the attempt. There is no implicit PUBACK delivery deadline:
 applications can bound receipt waits and explicitly close if their delivery policy
 requires abandoning the client. `close` requests bounded graceful shutdown;
@@ -106,7 +106,7 @@ In addition to MQTT 3.1.1, the client supports:
 - Flow control in both directions, and packet size limits. An operation that the broker
   doesn't support fails, without closing the connection.
 
-QoS 2, topic aliases, and AUTH packets are not supported.
+Topic aliases and AUTH packets are not supported.
 
 ## Embedded broker
 
@@ -138,7 +138,7 @@ exhausted.
 The broker in `mqtt.v5-broker` accepts MQTT 5 and MQTT 3.1.1 clients at the same time, and
 they can exchange messages. It has the same constructor. The one in `mqtt.broker` only
 accepts MQTT 3.1.1, and is smaller. The broker for MQTT 5 doesn't support shared
-subscriptions, QoS 2, topic aliases, and AUTH packets, and tells its clients so. The
+subscriptions, topic aliases, and AUTH packets, and tells its clients so. The
 properties of messages use the budget for payloads.
 
 See [storage and memory budgets](docs/storage.md) for the RAM cache and file spill

@@ -18,6 +18,8 @@ class BrokerLimits:
   subscriptions/int
   filter-bytes/int
   queued-per-session/int
+  /** The number of messages with QoS 2 for which a client hasn't completed the handshake. */
+  unreleased-per-session/int
   deliveries/int
   retained/int
   payload-bytes/int
@@ -29,7 +31,8 @@ class BrokerLimits:
   write-timeout/Duration
   idle-timeout/Duration
   constructor --.connections=4 --.sessions=8 --.subscriptions=16
-      --.filter-bytes=2048 --.queued-per-session=16 --.deliveries=64
+      --.filter-bytes=2048 --.queued-per-session=16
+      --.unreleased-per-session=64 --.deliveries=64
       --.retained=16 --.payload-bytes=32_768 --.packet-bytes=4096
       --.topic-bytes=256 --.client-id-bytes=128
       --.session-expiry=(Duration --h=1)
@@ -37,6 +40,7 @@ class BrokerLimits:
       --.write-timeout=(Duration --s=5)
       --.idle-timeout=(Duration --s=300):
     [connections, sessions, subscriptions, filter-bytes, queued-per-session,
+      unreleased-per-session,
       deliveries, retained, payload-bytes, packet-bytes, topic-bytes, client-id-bytes].do:
       if it < 1: throw "INVALID_ARGUMENT"
     if queued-per-session > 0xffff: throw "INVALID_ARGUMENT"
@@ -70,6 +74,8 @@ class Delivery_:
   /** The MQTT 5 identifiers of the subscriptions that match the message. */
   subscription-ids/List
   id/int? := null
+  /** Whether the client owns a message with QoS 2. It isn't in the store anymore. */
+  is-released/bool := false
   sent-generation/int := -1
   constructor .message .qos --.retain --.subscription-ids:
 
@@ -79,8 +85,7 @@ class Subscription_:
   id/int?
   constructor .entry .id:
 
-  /** The broker doesn't support QoS 2. */
-  qos -> int: return min 1 entry.max-qos
+  qos -> int: return entry.max-qos
 
 class BrokerSession_:
   id/string
@@ -91,6 +96,8 @@ class BrokerSession_:
   /** The $Subscription_ for each filter. */
   subscriptions/Map := {:}
   deliveries/List := []
+  /** The identifiers of messages with QoS 2 that the client might send again. */
+  unreleased/Set := {}
   connection/PacketConnection_? := null
   generation/int := 0
   next-id/int := 1
@@ -109,7 +116,8 @@ class BrokerSession_:
     in-flight := 0
     deliveries.do: | delivery/Delivery_ |
       if delivery.sent-generation != generation:
-        return delivery.qos > 0 and in-flight >= receive-maximum ? null : delivery
+        needs-room := delivery.qos > 0 and not delivery.is-released
+        return needs-room and in-flight >= receive-maximum ? null : delivery
       if delivery.qos > 0: in-flight++
     return null
 
@@ -243,7 +251,23 @@ monitor BrokerState_:
 
   publish-from session/BrokerSession_ generation/int packet/PublishPacket now/int:
     check-current_ session generation
+    if packet.qos == 2:
+      // The message was already published.
+      if session.unreleased.contains packet.packet-id: return
+      if session.unreleased.size >= limits_.unreleased-per-session:
+        throw (CapacityError "unreleased messages")
+      // First, since this is the only step that can be undone if there isn't enough memory.
+      session.unreleased.add packet.packet-id
+    defer: | is-exception _ |
+      if is-exception and packet.qos == 2: session.unreleased.remove packet.packet-id
     publish_ packet now --publisher=session
+
+  /** Notes that the client won't send the message again. Returns whether it was known. */
+  release-message session/BrokerSession_ generation/int id/int -> bool:
+    check-current_ session generation
+    if not session.unreleased.contains id: return false
+    session.unreleased.remove id
+    return true
 
   publish_ packet/PublishPacket now/int --publisher/BrokerSession_?:
     check-topic_ packet.topic
@@ -306,7 +330,7 @@ monitor BrokerState_:
     return qos < 0 ? null : Delivery_ message qos --retain=retain --subscription-ids=ids
 
   add-delivery_ session/BrokerSession_ delivery/Delivery_:
-    if delivery.qos == 1: delivery.id = allocate-id_ session
+    if delivery.qos > 0: delivery.id = allocate-id_ session
     session.deliveries.add delivery
     delivery-count_++
 
@@ -365,8 +389,9 @@ monitor BrokerState_:
       if delivery.sent-generation == -1 and message.is-expired now:
         remove-delivery_ session delivery
         continue
-      duplicate := delivery.sent-generation != -1 and delivery.qos == 1
+      duplicate := delivery.sent-generation != -1 and delivery.qos > 0
       delivery.sent-generation = generation
+      if delivery.is-released: return [delivery, PubRelPacket --packet-id=delivery.id]
       content := pool_.get message.key
       properties := session.connection.wire.message-properties content[..message.properties-size]
           --expiry-us=(message.expires-at and (max 0 (message.expires-at - now)))
@@ -385,12 +410,25 @@ monitor BrokerState_:
     if (delivery.qos == 0 or not accept) and session.deliveries.contains delivery:
       remove-delivery_ session delivery
 
-  ack session/BrokerSession_ generation/int packet/PubAckPacket:
+  /** Handles an acknowledgment. Returns the answer, or null if there is none. */
+  ack session/BrokerSession_ generation/int packet/PublishResponsePacket -> Packet?:
     check-current_ session generation
-    found := session.deliveries.filter: it.id == packet.packet-id
-    delivery := found.is-empty ? null : found.first
-    if delivery and delivery.sent-generation == generation:
-      remove-delivery_ session delivery
+    id := packet.packet-id
+    delivery/Delivery_? := null
+    session.deliveries.do: if it.id == id and it.sent-generation == generation: delivery = it
+    if packet is PubRecPacket:
+      // The client waits for an answer, even if it's for a message that we don't know.
+      if not delivery or delivery.qos != 2:
+        return PubRelPacket --packet-id=id --reason-code=PublishResponsePacket.UNKNOWN-ID
+      if packet.reason-code < 0x80:
+        if not delivery.is-released:
+          delivery.is-released = true
+          pool_.release delivery.message.key
+        return PubRelPacket --packet-id=id
+    else if delivery and (packet is PubCompPacket) != delivery.is-released:
+      throw (ProtocolError "unexpected acknowledgment")
+    if delivery: remove-delivery_ session delivery
+    return null
 
   is-current_ session/BrokerSession_ generation/int -> bool:
     return session.generation == generation and session.connection != null
@@ -413,7 +451,7 @@ monitor BrokerState_:
     throw (CapacityError "packet identifiers")
 
   remove-delivery_ session/BrokerSession_ delivery/Delivery_:
-    pool_.release delivery.message.key
+    if not delivery.is-released: pool_.release delivery.message.key
     session.deliveries.remove delivery
     delivery-count_--
 

@@ -132,7 +132,7 @@ It works like the client for MQTT 3.1.1; see $v3.Client. In addition:
 - The client respects the limits of the broker. An operation that needs a feature the
   broker doesn't have fails, but the client continues.
 
-The client supports QoS 0 and 1. It doesn't support topic aliases, or authentication with
+It doesn't support topic aliases, or authentication with
   AUTH packets.
 */
 class Client extends v3.Client:
@@ -218,7 +218,7 @@ class Client extends v3.Client:
     expiry := Properties.to-seconds options.session-expiry
     properties := Properties.from-map {
       Properties.SESSION-EXPIRY: expiry == 0 ? null : expiry,
-      Properties.RECEIVE-MAXIMUM: min 0xffff max-incoming_,
+      Properties.RECEIVE-MAXIMUM: min v3.ClientState_.MAX-UNRELEASED max-incoming_,
       Properties.MAXIMUM-PACKET-SIZE: wire_.max-packet-size,
       Properties.USER-PROPERTY: options.user-properties.is-empty ? null : options.user-properties,
     }

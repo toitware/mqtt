@@ -25,6 +25,7 @@ Each named function describes a behavior. Files group behaviors by boundary:
   wills, connection/subscription limits, connection replacement.
 - `file-store-test`: real files, cache eviction, corruption, failed writes, quotas,
   and background storage failure terminating the broker lifetime.
+- `qos-2-test`: both directions of the handshake, interrupted after each step.
 - `wire-v5-test`, `client-v5-test`, `broker-v5-test`: the same boundaries for MQTT 5. The
   expected bytes in `wire-v5-test` are written by hand, following the specification.
 - `tree-shaking.toit`: programs for MQTT 3.1.1 don't contain code for MQTT 5.

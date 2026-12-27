@@ -38,7 +38,7 @@ class Client:
   pending_/Map := {:}
   /** Operations of earlier connections that must be sent before any other. */
   resend_/Deque := Deque
-  /** The number of publishes that the broker of this connection hasn't acknowledged yet. */
+  /** The number of publishes of this connection that the broker hasn't completely acknowledged. */
   in-flight_/int := 0
   next-id_/int := 1
   started_/bool := false
@@ -152,9 +152,10 @@ class Client:
   /**
   Accepts a publish, blocking only for bounded admission capacity.
 
-  The payload is copied on admission. For QoS 1 the returned receipt completes
-    on PUBACK; for QoS 0 it completes after the write. Reconnection may duplicate
-    QoS 1 delivery. Timing out on the receipt does not cancel that delivery.
+  The payload is copied on admission. For QoS 1 and 2 the returned receipt completes when
+    the broker has acknowledged the message; for QoS 0 it completes after the write.
+    Reconnection may duplicate QoS 1 delivery, but not QoS 2 as long as the broker keeps the
+    session. Timing out on the receipt does not cancel that delivery.
   */
   publish topic/string payload/io.Data --qos/int=1 --retain/bool=false -> Receipt:
     return submit-publish_ topic payload --qos=qos --retain=retain
@@ -163,7 +164,7 @@ class Client:
       --properties/Properties?=null -> Receipt:
     check-started_
     validate-topic topic
-    if qos != 0 and qos != 1: throw "INVALID_ARGUMENT"
+    if not 0 <= qos <= 2: throw "INVALID_ARGUMENT"
     size := topic.size + payload.byte-size + 9 + (properties ? properties.byte-size : 0)
     check-size_ size
     return state_.submit size:
@@ -179,7 +180,7 @@ class Client:
   submit-subscribe_ entry/TopicQos --properties/Properties?=null -> Receipt:
     check-started_
     validate-filter entry.topic
-    if entry.max-qos != 0 and entry.max-qos != 1: throw "INVALID_ARGUMENT"
+    if not 0 <= entry.max-qos <= 2: throw "INVALID_ARGUMENT"
     size := entry.topic.size + 10 + (properties ? properties.byte-size : 0)
     check-size_ size
     return state_.submit size:
@@ -202,7 +203,7 @@ class Client:
   No message is dropped if the application is slower than the broker. When the inbox is
     full (see the constructor), then the client stops reading from the connection until
     this method takes a message. The broker has to keep the other messages. It only gets
-    the acknowledgment for a QoS 1 message when the message is in the inbox.
+    the acknowledgment for a message with QoS 1 or 2 when the message is in the inbox.
 
   While the client isn't reading, it doesn't see acknowledgments that the broker sent after
     the unread messages. It is fine to call $publish, $subscribe, or $unsubscribe between
@@ -461,7 +462,9 @@ class Client:
       if packet is UnsubscribePacket: subscriptions_.remove (packet as UnsubscribePacket).topics.first
       if not operation.registered: register_ operation
       connection.write packet
-      if packet is PublishPacket: in-flight_++
+      if packet is PublishPacket:
+        operation.in-flight = true
+        in-flight_++
     if failure:
       if operation.registered: pending_.remove packet.packet-id
       if packet is SubscribePacket: forget-subscription_ (packet as SubscribePacket)
@@ -504,11 +507,13 @@ class Client:
     changing := {}
     pending_.do --values: | operation/Operation_ |
       packet := operation.packet
+      operation.in-flight = false
       if packet is SubscribePacket: changing.add (packet as SubscribePacket).topics.first.topic
       if packet is UnsubscribePacket: changing.add (packet as UnsubscribePacket).topics.first
       if packet is PublishPacket: (packet as PublishPacket).duplicate = true
       resend_.add operation
     if had-session: return
+    state_.forget-unreleased
     subscriptions_.do: | filter/string subscription/SubscribePacket |
       if changing.contains filter: continue.do
       packet := SubscribePacket subscription.topics --packet-id=1 --properties=subscription.properties
@@ -520,29 +525,49 @@ class Client:
       keepalive.received-pong
     else if packet is PublishPacket:
       // The message is already in the inbox.
-      if (packet as PublishPacket).qos > 0:
-        connection.write (PubAckPacket --packet-id=packet.packet-id)
-        return true
+      qos := (packet as PublishPacket).qos
+      if qos == 0: return false
+      connection.write
+          qos == 1 ? (PubAckPacket --packet-id=packet.packet-id) : (PubRecPacket --packet-id=packet.packet-id)
+      return true
+    else if packet is PubRelPacket:
+      is-known := state_.release-message packet.packet-id
+      connection.write
+          PubCompPacket --packet-id=packet.packet-id --reason-code=(is-known ? 0 : PublishResponsePacket.UNKNOWN-ID)
+      return true
     else if packet is AckPacket:
       operation/Operation_? := pending_.get packet.packet-id
-      if operation: handle-acknowledgment_ packet operation
+      if operation: return handle-acknowledgment_ packet operation connection
+      if packet is PubRecPacket:
+        // Without an answer, the broker would wait forever.
+        connection.write (PubRelPacket --packet-id=packet.packet-id --reason-code=PublishResponsePacket.UNKNOWN-ID)
+        return true
     else if packet is DisconnectPacket:
       handle-disconnect_ (packet as DisconnectPacket)
     else:
       throw (ProtocolError "unexpected packet")
     return false
 
-  handle-acknowledgment_ packet/Packet operation/Operation_ -> none:
+  /** Handles the acknowledgment for an $operation. Returns whether it wrote an answer. */
+  handle-acknowledgment_ packet/Packet operation/Operation_ connection/PacketConnection_ -> bool:
     sent := operation.packet
     result/int? := null
     failure/MqttError? := null
     if sent is PublishPacket:
-      if packet is not PubAckPacket: throw (ProtocolError "expected PUBACK")
-      in-flight_--
-      code := (packet as PubAckPacket).reason-code
+      publish := sent as PublishPacket
+      if publish.qos == 1 and packet is not PubAckPacket: throw (ProtocolError "expected PUBACK")
+      if publish.qos == 2 and packet is not PubRecPacket: throw (ProtocolError "expected PUBREC")
+      code := (packet as PublishResponsePacket).reason-code
       if is-failure_ code:
-        failure = rejection_ "PUBLISH_REJECTED" --code=code --acknowledgment=packet
-            --topic=(sent as PublishPacket).topic
+        failure = rejection_ "PUBLISH_REJECTED" --code=code --acknowledgment=packet --topic=publish.topic
+      else if publish.qos == 2:
+        // The broker owns the message now. From here on, sending it again would duplicate it.
+        operation.packet = PubRelPacket --packet-id=packet.packet-id
+        connection.write operation.packet
+        return true
+    else if sent is PubRelPacket:
+      // If the broker doesn't know the identifier, then it has already completed the message.
+      if packet is not PubCompPacket: throw (ProtocolError "expected PUBCOMP")
     else if sent is SubscribePacket:
       if packet is not SubAckPacket: throw (ProtocolError "expected SUBACK")
       subscription := sent as SubscribePacket
@@ -564,9 +589,11 @@ class Client:
       if not codes.is-empty and is-failure_ codes.first:
         failure = rejection_ "UNSUBSCRIPTION_REJECTED" --code=codes.first --acknowledgment=packet
             --topic=(sent as UnsubscribePacket).topics.first
+    if operation.in-flight: in-flight_--
     pending_.remove packet.packet-id
     state_.complete operation --value=result --failure=failure
     if failure and operation.internal: throw failure
+    return false
 
   static is-failure_ code/int -> bool:
     return code >= SubAckPacket.FAILED-SUBSCRIPTION-QOS

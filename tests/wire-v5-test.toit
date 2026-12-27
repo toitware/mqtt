@@ -54,6 +54,9 @@ test-encodings:
   // Success without properties has a short form.
   check-encoding #[0x40, 2, 0, 5] (PubAckPacket --packet-id=5)
   check-encoding #[0x40, 4, 0, 5, 0x97, 0] (PubAckPacket --packet-id=5 --reason-code=0x97)
+  check-encoding #[0x50, 2, 0, 5] (PubRecPacket --packet-id=5)
+  check-encoding #[0x62, 4, 0, 5, 0x92, 0] (PubRelPacket --packet-id=5 --reason-code=0x92)
+  check-encoding #[0x70, 2, 0, 5] (PubCompPacket --packet-id=5)
   check-encoding
       #[0x82, 9, 0, 1, 2, 0x0b, 3, 0, 1, 'f', 0x2d]
       SubscribePacket [TopicQos "f" --max-qos=1 --options=0x2c] --packet-id=1
@@ -89,6 +92,8 @@ test-malformed:
     #[0x30, 8, 0, 1, 't', 4, 0x08, 0, 1, '#'],      // Wildcard in the response topic.
     #[0x82, 7, 0, 1, 0, 0, 1, 'f', 0x31],           // Retain handling is 3.
     #[0x82, 7, 0, 1, 0, 0, 1, 'f', 0x03],           // QoS is 3.
+    #[0x36, 6, 0, 1, 't', 0, 1, 0],                 // QoS is 3.
+    #[0x60, 2, 0, 1],                               // PUBREL without its flag.
     #[0x82, 7, 0, 1, 0, 0, 1, 'f', 0x41],           // Reserved option.
     #[0xb0, 3, 0, 1, 0],                            // No reason code.
     #[0xf0, 0],                                     // AUTH isn't supported.
@@ -99,8 +104,6 @@ test-malformed:
   failure := catch: decode #[0x30, 6, 0, 0, 3, 0x23, 0, 1]
   expect failure is ProtocolError
   expect-equals ReasonCode.TOPIC-ALIAS-INVALID (ReasonCode.from-failure failure)
-  failure = catch: decode #[0x34, 6, 0, 1, 't', 0, 1, 0]
-  expect-equals ReasonCode.QOS-NOT-SUPPORTED (ReasonCode.from-failure failure)
   expect-equals ReasonCode.PACKET-TOO-LARGE
       ReasonCode.from-failure (catch: decode #[0x30, 0xff, 0x7f])
 

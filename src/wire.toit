@@ -12,7 +12,7 @@ import .topic-qos
 import .topics
 
 /**
-A bounded MQTT 3.1.1 codec supporting QoS 0 and 1.
+A bounded MQTT 3.1.1 codec.
 
 Decoding consumes the entire frame before returning, including publish payloads.
   The limit applies to the entire encoded packet and is checked before allocating
@@ -120,7 +120,8 @@ class Wire:
     return buffer.bytes[start..]
 
   static fixed-flags_ kind/int -> int:
-    return kind == SubscribePacket.TYPE or kind == UnsubscribePacket.TYPE ? 0b0010 : 0
+    has-flag := kind == SubscribePacket.TYPE or kind == UnsubscribePacket.TYPE or kind == PubRelPacket.TYPE
+    return has-flag ? 0b0010 : 0
 
   static publish-flags_ packet/PublishPacket -> int:
     return (packet.duplicate ? 0b1000 : 0) | (packet.qos << 1) | (packet.retain ? 1 : 0)
@@ -162,6 +163,12 @@ class Wire:
           --properties=properties
     if kind == PubAckPacket.TYPE:
       return PubAckPacket --packet-id=body.uint16
+    if kind == PubRecPacket.TYPE:
+      return PubRecPacket --packet-id=body.uint16
+    if kind == PubRelPacket.TYPE:
+      return PubRelPacket --packet-id=body.uint16
+    if kind == PubCompPacket.TYPE:
+      return PubCompPacket --packet-id=body.uint16
     if kind == SubscribePacket.TYPE:
       id := body.uint16
       properties := read-properties_ body --kind=kind
@@ -279,7 +286,7 @@ class Wire:
       if p.password and p.password.size > 0xffff: throw "password too long"
       if p.last-will:
         validate-topic p.last-will.topic
-        if p.last-will.qos > 1: reject-qos_ "unsupported will qos"
+        validate-qos_ p.last-will.qos
         if p.last-will.payload.size > 0xffff: throw "will payload too long"
     else if packet is ConnAckPacket:
       p := packet as ConnAckPacket
@@ -288,22 +295,23 @@ class Wire:
     else if packet is PublishPacket:
       p := packet as PublishPacket
       validate-publish_ p
-      if not 0 <= p.qos <= 1: reject-qos_ "unsupported publish qos"
+      validate-qos_ p.qos
       if p.qos == 0 and p.duplicate: throw "duplicate qos zero"
-      if p.qos == 1: validate-id_ p.packet-id
+      if p.qos > 0: validate-id_ p.packet-id
     else if packet is SubscribePacket:
       p := packet as SubscribePacket
       validate-id_ p.packet-id
       if p.topics.is-empty: throw "empty subscription"
       p.topics.do:
         validate-filter it.topic
+        validate-qos_ it.max-qos
         validate-options_ it
     else if packet is UnsubscribePacket:
       p := packet as UnsubscribePacket
       validate-id_ p.packet-id
       if p.topics.is-empty: throw "empty unsubscription"
       p.topics.do: validate-filter it
-    else if packet is AckPacket:
+    else if packet is AckPacket or packet is PubRelPacket:
       validate-id_ packet.packet-id
       if packet is SubAckPacket:
         p := packet as SubAckPacket
@@ -313,6 +321,9 @@ class Wire:
   static byte-list_ body/Bytes -> List:
     codes := body.rest
     return List codes.size: codes[it]
+
+  static validate-qos_ qos/int -> none:
+    if not 0 <= qos <= 2: throw "invalid qos"
 
   static validate-id_ id/int?:
     if not id or not 1 <= id <= 0xffff: throw "invalid packet id"
@@ -330,11 +341,7 @@ class Wire:
     validate-topic packet.topic
 
   validate-options_ entry/TopicQos -> none:
-    if not 0 <= entry.max-qos <= 1 or entry.options != 0: throw "unsupported subscription qos"
+    if entry.options != 0: throw "reserved subscription options"
 
   validate-granted_ qos/int -> none:
-    if qos != 0 and qos != 1 and qos != SubAckPacket.FAILED-SUBSCRIPTION-QOS:
-      throw "unsupported suback qos"
-
-  reject-qos_ reason/string -> none:
-    throw reason
+    if qos != SubAckPacket.FAILED-SUBSCRIPTION-QOS: validate-qos_ qos

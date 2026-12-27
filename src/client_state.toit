@@ -21,9 +21,16 @@ class Message:
     duplicate = packet.duplicate
 
 class Operation_:
-  packet/Packet
+  /**
+  The packet to send, and to send again after reconnecting.
+
+  Once the broker owns a message with QoS 2, this is the $PubRelPacket.
+  */
+  packet/Packet := ?
   /** Whether the packet was given an identifier, and might have been written. */
   registered/bool := false
+  /** Whether this message counts as unacknowledged for the broker of the current connection. */
+  in-flight/bool := false
   receipt/Completion_ := Completion_
   bytes/int
   internal/bool
@@ -55,6 +62,8 @@ Incoming messages are charged to the inbox when the reader hands them over, and 
 */
 monitor ClientState_:
   static MAX-CONTROL-EVENTS_ ::= 16
+  /** Brokers usually have at most 10 to 100 unacknowledged messages for each client. */
+  static MAX-UNRELEASED ::= 256
 
   max-operations_/int
   max-bytes_/int
@@ -75,6 +84,12 @@ monitor ClientState_:
   incoming-count_/int := 0
   /** The size of the messages in $incoming_ and in $packets_. */
   incoming-bytes_/int := 0
+  /**
+  The identifiers of messages with QoS 2 that the broker might send again.
+
+  They belong to the session, and are kept while there is no connection.
+  */
+  unreleased_/Set := {}
   generation_/int := 0
   /** Whether the reader waits for the application. */
   paused/bool := false
@@ -171,9 +186,33 @@ monitor ClientState_:
       return operations_.remove-first
     prefer-operation_ = true
     event/PacketEvent_ := packets_.remove-first
-    if event.is-message: incoming_.add event.packet
+    if event.is-message: deliver_ event
     else: control-events_--
     return event
+
+  /** Adds a message to the inbox, unless it has QoS 2 and was already there. */
+  deliver_ event/PacketEvent_:
+    message := event.packet as PublishPacket
+    if message.qos == 2:
+      if unreleased_.contains message.packet-id:
+        release_ event
+        return
+      if unreleased_.size >= MAX-UNRELEASED: throw (CapacityError "unreleased messages")
+      unreleased_.add message.packet-id
+    // If there isn't enough memory, then the broker must send the message again.
+    defer: | is-exception _ |
+      if is-exception and message.qos == 2: unreleased_.remove message.packet-id
+    incoming_.add message
+
+  /** Notes that the broker won't send the message again. Returns whether it was known. */
+  release-message id/int -> bool:
+    if not unreleased_.contains id: return false
+    unreleased_.remove id
+    return true
+
+  /** Forgets the messages of the last session. The identifiers now stand for different ones. */
+  forget-unreleased -> none:
+    unreleased_.clear
 
   has-event_ packets-only/bool -> bool:
     return not packets_.is-empty or (not packets-only and not operations_.is-empty)

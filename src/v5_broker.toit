@@ -33,9 +33,9 @@ The properties of stored messages count as part of the payload.
 
 The broker drops messages that expire before it can send them, publishes wills after their
   delay, and removes expired sessions, without a call to $expire-sessions. If it can't store a
-  QoS 1 message, then it tells an MQTT 5 client so, instead of closing the connection.
+  message with QoS 1 or 2, then it tells an MQTT 5 client so, instead of closing the connection.
 
-It doesn't support QoS 2, shared subscriptions, topic aliases, and authentication with AUTH
+It doesn't support shared subscriptions, topic aliases, and authentication with AUTH
   packets, and tells the clients so.
 */
 class Broker extends v3.Broker:
@@ -80,7 +80,7 @@ class Broker extends v3.Broker:
         --properties=Properties.from-map {
           Properties.SESSION-EXPIRY: expiry == requested-expiry ? null : expiry,
           Properties.ASSIGNED-CLIENT-ID: request.client-id == "" ? session.id : null,
-          Properties.MAXIMUM-QOS: 1,
+          Properties.RECEIVE-MAXIMUM: min 0xffff limits_.unreleased-per-session,
           Properties.MAXIMUM-PACKET-SIZE: limits_.packet-bytes,
           Properties.SHARED-AVAILABLE: 0,
         }
@@ -94,9 +94,11 @@ class Broker extends v3.Broker:
         : ReasonCode.from-failure failure
     return ConnAckPacket --return-code=code --properties=Properties
 
-  publish-refusal_ request/ConnectPacket packet/PublishPacket failure/any -> PubAckPacket?:
+  publish-refusal_ request/ConnectPacket packet/PublishPacket failure/any -> Packet?:
     if not request.properties or packet.qos == 0 or failure is not CapacityError: return null
-    return PubAckPacket --packet-id=packet.packet-id --reason-code=ReasonCode.QUOTA-EXCEEDED
+    code := ReasonCode.QUOTA-EXCEEDED
+    if packet.qos == 2: return PubRecPacket --packet-id=packet.packet-id --reason-code=code
+    return PubAckPacket --packet-id=packet.packet-id --reason-code=code
 
   farewell_ request/ConnectPacket connection/PacketConnection_ failure/any -> none:
     if not request.properties: return

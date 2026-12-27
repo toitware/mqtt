@@ -30,7 +30,7 @@ abstract class Packet:
 
   constructor .type --.packet-id=null --.properties=null:
 
-/** A packet that acknowledges the packet with the same identifier. */
+/** A packet that acknowledges a packet of the receiver, which has the same identifier. */
 interface AckPacket:
   packet-id -> int?
 
@@ -109,17 +109,56 @@ class PublishPacket extends Packet:
       result += " ..."
     return result
 
-class PubAckPacket extends Packet implements AckPacket:
-  static TYPE ::= 4
+/** A packet of the handshake that acknowledges a $PublishPacket. */
+abstract class PublishResponsePacket extends Packet:
+  /** The MQTT 5 reason code if the receiver doesn't know the packet identifier. */
+  static UNKNOWN-ID ::= 0x92
 
   /** An MQTT 5 reason code. Always zero for MQTT 3.1.1. */
   reason-code /int
 
-  constructor --packet-id/int --.reason-code=0 --properties/Properties?=null:
-    super TYPE --packet-id=packet-id --properties=properties
+  constructor type/int --packet-id/int --.reason-code --properties/Properties?:
+    super type --packet-id=packet-id --properties=properties
+
+/** The answer to a message with QoS 1. */
+class PubAckPacket extends PublishResponsePacket implements AckPacket:
+  static TYPE ::= 4
+
+  constructor --packet-id/int --reason-code/int=0 --properties/Properties?=null:
+    super TYPE --packet-id=packet-id --reason-code=reason-code --properties=properties
 
   stringify -> string:
     return "PubAck($packet-id)"
+
+/** The answer to a message with QoS 2. The receiver now owns the message. */
+class PubRecPacket extends PublishResponsePacket implements AckPacket:
+  static TYPE ::= 5
+
+  constructor --packet-id/int --reason-code/int=0 --properties/Properties?=null:
+    super TYPE --packet-id=packet-id --reason-code=reason-code --properties=properties
+
+  stringify -> string:
+    return "PubRec($packet-id)"
+
+/** The answer to a $PubRecPacket. The sender won't send the message again. */
+class PubRelPacket extends PublishResponsePacket:
+  static TYPE ::= 6
+
+  constructor --packet-id/int --reason-code/int=0 --properties/Properties?=null:
+    super TYPE --packet-id=packet-id --reason-code=reason-code --properties=properties
+
+  stringify -> string:
+    return "PubRel($packet-id)"
+
+/** The answer to a $PubRelPacket. The packet identifier can be used again. */
+class PubCompPacket extends PublishResponsePacket implements AckPacket:
+  static TYPE ::= 7
+
+  constructor --packet-id/int --reason-code/int=0 --properties/Properties?=null:
+    super TYPE --packet-id=packet-id --reason-code=reason-code --properties=properties
+
+  stringify -> string:
+    return "PubComp($packet-id)"
 
 class SubscribePacket extends Packet:
   static TYPE ::= 8

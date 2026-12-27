@@ -30,6 +30,15 @@ client-with-mosquitto:
       expect-equals "ready" message.payload.to-string
       expect message.retain
       (client.unsubscribe "state").wait
+      expect-equals 2 (client.subscribe "exact" --max-qos=2).wait
+      // Fewer messages than fit into the inbox, since this task also receives them.
+      5.repeat:
+        receipts := List 10: client.publish "exact" "$it" --qos=2
+        10.repeat: | index/int |
+          exact := client.receive
+          expect-equals 2 exact.qos
+          expect-equals "$index" exact.payload.to-string
+        receipts.do: it.wait
       (client.publish "state" #[] --retain).wait
       client.close
       client.wait-closed
@@ -164,6 +173,12 @@ v5-broker-with-mosquitto-clients:
     broker.close
     broker.wait-closed
   with-timeout --ms=10_000:
+    ["mqttv311", "mqttv5"].do: | version/string |
+      pipe.backticks ["mosquitto_pub", "-V", version, "-h", "127.0.0.1", "-p", "$port",
+          "-t", "exact", "-m", "2", "-q", "2", "-r"]
+      value := pipe.backticks ["mosquitto_sub", "-V", version, "-h", "127.0.0.1", "-p", "$port",
+          "-t", "exact", "-q", "2", "-C", "1", "-W", "5", "-F", "%p %q"]
+      expect-equals "2 2" value.trim
     pipe.backticks ["mosquitto_pub", "-V", "mqttv5", "-h", "127.0.0.1", "-p", "$port",
         "-t", "sensor/temperature", "-m", "42", "-q", "1", "-r",
         "-D", "PUBLISH", "content-type", "text/plain",
