@@ -118,6 +118,8 @@ class BrokerSession_:
   generation/int := 0
   next-id/int := 1
   disconnected-at/int := 0
+  /** The last time that the client took or acknowledged a message, or had none in its queue. */
+  progress-at/int := 0
   will/StoredMessage_? := null
   will-delay-us/int := 0
   constructor .id:
@@ -209,8 +211,9 @@ monitor BrokerState_:
       if is-exception:
         finish-will_ session now --no-publish
         if created: discard_ session
-    if request.last-will: store-will_ session request.last-will
+    if request.last-will: store-will_ session request.last-will now
     session.connection = connection
+    session.progress-at = now
     session.expiry-us = requested-expiry-us_ request
     session.receive-maximum = 0xffff
     if request.properties:
@@ -245,11 +248,12 @@ monitor BrokerState_:
     session.deliveries.copy.do: | delivery/Delivery_ |
       if delivery.qos == 0: remove-delivery_ session delivery
 
-  store-will_ session/BrokerSession_ will/LastWill:
+  store-will_ session/BrokerSession_ will/LastWill now/int:
     check-topic_ will.topic
     content := content_ will.payload will.properties
     message := new-message_ will.topic will.qos will.payload will.properties --retain=will.retain
         --content=content
+    make-room_ 0 --bytes=content.size now
     message.key = pool_.add content 1
     session.will = message
     delay := will.properties ? will.properties[Properties.WILL-DELAY] : null
@@ -313,8 +317,9 @@ monitor BrokerState_:
   /**
   Queues the $message for all subscribers.
 
-  Throws if one of them doesn't have enough room, unless the message has QoS 0 for it. Then it
-    just doesn't get the message.
+  Throws if one of them doesn't have enough room. The publisher can then send it again later. But
+    a subscriber doesn't get the message, and the publisher doesn't notice, if the message has
+    QoS 0 for this subscriber, or if the subscriber is blocked; see $is-blocked_.
 
   The $content is null if the message is already in the store.
   */
@@ -324,21 +329,27 @@ monitor BrokerState_:
     sessions_.do --values: | session/BrokerSession_ |
       delivery := match_ session message --is-publisher=(identical session publisher)
       if not delivery or (delivery.qos == 0 and not session.connection): continue.do
-      if not has-room_ session --others=recipients.size:
-        if delivery.qos > 0: throw (CapacityError "queued deliveries")
+      if not has-room_ session delivery.qos now --others=recipients.size:
+        if delivery.qos > 0 and not is-blocked_ session now: throw (CapacityError "queued deliveries")
         dropped-messages++
         continue.do
       recipients.add [session, delivery]
     if shared_:
-      dropped-messages += shared_.add-recipients message recipients: | session/BrokerSession_ |
-        // The session might already receive this message for another subscription.
-        added := 0
-        recipients.do: if identical it[0] session: added++
-        (has-room_ session --others=recipients.size) and session.deliveries.size + added < limits_.queued-per-session
-    if delivery-count_ + recipients.size > limits_.deliveries: throw (CapacityError "deliveries")
+      dropped-messages += shared_.add-recipients message recipients
+          --is-blocked=: is-blocked_ it now
+          --has-room=: | session/BrokerSession_ qos/int |
+            // The session might already receive this message for another subscription.
+            added := 0
+            recipients.do: if identical it[0] session: added++
+            has-room_ session qos now --others=recipients.size --added=added
     old/StoredMessage_? := message.retain ? (retained_.get message.topic) : null
     keep := message.retain and message.payload-size > 0
     if keep and not old and retained_.size >= limits_.retained: throw (CapacityError "retained topics")
+    if content and (keep or not recipients.is-empty):
+      may-drop := message.qos > 0 or message.retain
+      if not (make-room_ 0 --bytes=content.size --drop=may-drop now) and not may-drop:
+        dropped-messages += recipients.size
+        return
     // All recipients have room. From here on, only the memory can run out.
     if keep or not recipients.is-empty:
       // This function has its own reference, which it releases at the end.
@@ -370,6 +381,7 @@ monitor BrokerState_:
 
   add-delivery_ session/BrokerSession_ delivery/Delivery_:
     if delivery.qos > 0: delivery.id = allocate-id_ session
+    if session.deliveries.is-empty: session.progress-at = Time.monotonic-us
     session.deliveries.add delivery
     delivery-count_++
 
@@ -397,7 +409,8 @@ monitor BrokerState_:
     if not subscription.is-shared and (handling == 0 or (handling == 1 and is-new)):
       retained = retained_.values.filter: | message/StoredMessage_ |
         (matches filter message.topic) and not message.is-expired now
-    check-deliveries_ session retained.size
+    if session.deliveries.size + retained.size > limits_.queued-per-session or not make-room_ retained.size now:
+      throw (CapacityError "queued deliveries")
     ids := subscription.id ? [subscription.id] : []
     retained.do: | message/StoredMessage_ |
       add-delivery_ session
@@ -455,6 +468,7 @@ monitor BrokerState_:
   /** Releases a message that doesn't need an acknowledgment, or that the client can't $accept. */
   sent session/BrokerSession_ generation/int delivery/Delivery_ --accept/bool:
     if session.generation != generation: return
+    session.progress-at = Time.monotonic-us
     if not accept: dropped-messages++
     if (delivery.qos == 0 or not accept) and session.deliveries.contains delivery:
       remove-delivery_ session delivery
@@ -465,6 +479,7 @@ monitor BrokerState_:
     id := packet.packet-id
     delivery/Delivery_? := null
     session.deliveries.do: if it.id == id and it.sent-generation == generation: delivery = it
+    if delivery: session.progress-at = Time.monotonic-us
     if packet is PubRecPacket:
       // The client waits for an answer, even if it's for a message that we don't know.
       if not delivery or delivery.qos != 2:
@@ -488,13 +503,50 @@ monitor BrokerState_:
   check-topic_ topic/string:
     if topic.size > limits_.topic-bytes: throw (CapacityError "topic bytes")
 
-  check-deliveries_ session/BrokerSession_ count/int:
-    if session.deliveries.size + count > limits_.queued-per-session or delivery-count_ + count > limits_.deliveries:
-      throw (CapacityError "queued deliveries")
+  /**
+  Whether the $session can take a message, if the same message is also for $others sessions.
 
-  /** Whether the $session can take a message, if the same message is also for $others sessions. */
-  has-room_ session/BrokerSession_ --others/int -> bool:
-    return session.deliveries.size < limits_.queued-per-session and delivery-count_ + others < limits_.deliveries
+  The $added messages are already for this session, but not in its queue yet.
+  */
+  has-room_ session/BrokerSession_ qos/int now/int --others/int --added/int=0 -> bool:
+    if session.deliveries.size + added >= limits_.queued-per-session: return false
+    return make-room_ (others + 1) --drop=(qos > 0) now
+
+  /**
+  Whether nobody knows when the client of the $session will take its messages.
+
+  It is either offline, or hasn't acknowledged anything for some time. A publisher can't wait
+    for such a client. Otherwise one client could stop all others.
+  */
+  is-blocked_ session/BrokerSession_ now/int -> bool:
+    return not session.connection or now - session.progress-at >= limits_.write-timeout.in-us
+
+  /**
+  Makes room for $count more messages in queues, and $bytes more in the store.
+
+  If $drop is true, then drops messages for blocked sessions if that's necessary.
+  Returns whether there is enough room.
+  */
+  make-room_ count/int --bytes/int=0 --drop/bool=true now/int -> bool:
+    while delivery-count_ + count > limits_.deliveries or pool_.bytes + bytes > limits_.payload-bytes:
+      if not drop or bytes > limits_.payload-bytes or not drop-blocked_ now: return false
+    return true
+
+  /**
+  Drops the newest message of the blocked session that has the most messages.
+
+  Returns false if there is no such session. Never drops messages that the client might know.
+  */
+  drop-blocked_ now/int -> bool:
+    victim/BrokerSession_? := null
+    sessions_.do --values: | session/BrokerSession_ |
+      if session.deliveries.is-empty or not is-blocked_ session now: continue.do
+      if session.deliveries.last.sent-generation != -1: continue.do
+      if not victim or session.deliveries.size > victim.deliveries.size: victim = session
+    if not victim: return false
+    remove-delivery_ victim victim.deliveries.last
+    dropped-messages++
+    return true
 
   allocate-id_ session/BrokerSession_ -> int:
     0xffff.repeat:
@@ -520,7 +572,8 @@ monitor BrokerState_:
 
   /** Gives a shared message to another session, if there is one. */
   reassign_ delivery/Delivery_ -> none:
-    heir := shared_.reassign delivery: it.deliveries.size < limits_.queued-per-session
+    heir := shared_.reassign delivery --has-room=: | session/BrokerSession_ _ |
+      session.deliveries.size < limits_.queued-per-session
     if not heir: return
     add-delivery_ heir[0] heir[1]
     pool_.retain delivery.message.key

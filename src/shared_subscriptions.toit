@@ -60,16 +60,17 @@ class SharedSubscriptions:
   Chooses one session of each matching group for the $message.
 
   Adds a list with the session and its delivery to the $recipients.
-  The $has-room block returns whether a session can take one more message.
-  If no session of a group has room, then throws if the message has QoS 1 or 2. Otherwise the
-    group doesn't get the message. Returns the number of these groups.
+  The $has-room block returns whether a session can take one more message with the given QoS.
+  If no session of a group has room, then throws if the message has QoS 1 or 2, unless
+    $is-blocked returns true for all of these sessions. Otherwise the group doesn't get the message.
+    Returns the number of these groups.
   */
-  add-recipients message/StoredMessage_ recipients/List [has-room] -> int:
+  add-recipients message/StoredMessage_ recipients/List [--has-room] [--is-blocked] -> int:
     dropped := 0
     shares_.do: | filter/string share/Share_ |
       if matches share.filter message.topic:
         recipient := choose_ filter share message has-room --if-full=: | qos/int |
-          if qos > 0: throw (CapacityError "queued deliveries")
+          if qos > 0 and not (share.sessions.every: is-blocked.call it): throw (CapacityError "queued deliveries")
           dropped++
           null
         if recipient: recipients.add recipient
@@ -80,7 +81,7 @@ class SharedSubscriptions:
 
   Returns a list with the session and its new delivery, or null.
   */
-  reassign delivery/Delivery_ [has-room] -> List?:
+  reassign delivery/Delivery_ [--has-room] -> List?:
     share/Share_? := shares_.get delivery.share
     if not share: return null
     // Another client must not get a message with QoS 2 that this one might have received.
@@ -95,7 +96,7 @@ class SharedSubscriptions:
       subscription/Subscription_ := session.subscriptions[filter]
       qos := min message.qos subscription.qos
       if qos == 0 and not session.connection: continue.do
-      if not has-room.call session:
+      if not has-room.call session qos:
         full-qos = max full-qos qos
         continue.do
       recipient := [

@@ -55,9 +55,9 @@ One state monitor owns sessions and payload references. Each accepted connection
 Persistent sessions survive network reconnection, but not broker restart. Expiry
   is applied on admission or explicitly with expire-sessions. All payloads are
   bounded, including retained messages and wills. Capacity exhaustion closes an
-  incoming publisher without acknowledging its message. A message with QoS 0 is just
-  not delivered to a subscriber without capacity, and increments the dropped-messages
-  statistic. Unpublishable wills increment the dropped-wills statistic.
+  incoming publisher without acknowledging its message. But a subscriber without capacity
+  just doesn't get a message if it has QoS 0, or if the subscriber is offline or stuck.
+  This increments the dropped-messages statistic. Unpublishable wills increment the dropped-wills statistic.
 */
 class Broker:
   static ACCEPT-RETRY-DELAY_ ::= Duration --ms=100

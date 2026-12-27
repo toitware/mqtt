@@ -13,14 +13,21 @@ The properties of MQTT 5 messages are stored in front of the payload, and count 
 Zero-length payloads still consume delivery/retained/session slots. There is no
 unbounded offline queue. At capacity, subscriptions receive a failed SUBACK, new
 sessions are refused, or a publisher is disconnected without PUBACK. Clients that use
-MQTT 5 stay connected, and get a PUBACK or PUBREC with an error instead. Wills that
+MQTT 5 stay connected, and get a PUBACK or PUBREC with an error instead. A publisher can
+then send the message again, when the subscribers have taken some of theirs. Wills that
 cannot be routed within capacity increment `stats["dropped-wills"]`. A message that a
 full subscriber would get with QoS 0 is dropped for this subscriber, and increments
 `stats["dropped-messages"]`. So do messages that are larger than the packets that an MQTT 5
 client accepts.
 
-So one persistent session that is full stops all publishers with QoS 1 or 2 that it is
-subscribed to. A full session table keeps new clients away until a session expires. If
+Publishers don't wait for blocked subscribers. These are clients that are offline, or that haven't taken
+or acknowledged any message for `--write-timeout`. If the queue of a blocked subscriber is full, then it
+misses new messages, also those with QoS 1 and 2. If there is no more room for the
+messages of all sessions together, then the blocked session with the most messages loses its
+newest ones. `stats["dropped-messages"]` counts all of these. Increase `--queued-per-session`, `--deliveries`, and
+`--payload-bytes` if clients have to get everything after being offline for a longer time.
+
+A full session table keeps new clients away until a session expires. If
 you don't trust all clients, use authentication, and a short `--session-expiry`.
 
 A packet can subscribe to at most 64 filters, even if a session can have more, and only the first 64 user properties of a

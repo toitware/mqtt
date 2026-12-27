@@ -363,6 +363,14 @@ shared-messages-prefer-connected-clients:
     barrier online
     offline = connect listener "offline" --properties=expiry
     2.repeat: expect-equals #[2 + it] (receive-publish offline).payload
+    // If all members are offline, then nobody waits for them.
+    [offline, online].do:
+      it.send DisconnectPacket
+      expect-null it.receive
+    before := broker.stats["dropped-messages"]
+    5.repeat: broker.publish "a" #[it]
+    expect-equals 4 broker.stats["deliveries"]
+    expect-equals before + 1 broker.stats["dropped-messages"]
 
 shared-messages-survive-their-session:
   with-broker: | listener broker/Broker |

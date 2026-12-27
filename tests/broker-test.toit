@@ -46,10 +46,11 @@ bounded-offline-delivery:
   expect-equals 1 broker.stats["deliveries"]
   expect-equals 3 broker.stats["payload-bytes"]
 
-  // A full queue must not acknowledge a second message it cannot own.
+  // An offline subscriber with a full queue doesn't stop the publisher.
   publisher.send (PublishPacket "events/two" #[4] --qos=1 --retain=false --packet-id=2)
-  expect-null publisher.receive
+  expect publisher.receive is PubAckPacket
   expect-equals 1 broker.stats["deliveries"]
+  expect-equals 1 broker.stats["dropped-messages"]
 
   subscriber = connect listener "subscriber"
   message := subscriber.receive as PublishPacket
@@ -60,6 +61,71 @@ bounded-offline-delivery:
   expect-equals 0 broker.stats["payload-bytes"]
   broker.close
   broker.wait-closed
+
+// Publishers have to wait for a subscriber that is only slow, but not for one that is stuck.
+only-working-subscribers-stop-publishers:
+  listener := MemoryListener
+  broker := Broker listener
+      --limits=(BrokerLimits --queued-per-session=2 --write-timeout=(Duration --ms=100))
+  broker.start
+  subscriber := connect listener "subscriber" --clean
+  subscribe subscriber "a"
+  // The time without messages doesn't count.
+  sleep --ms=150
+  2.repeat: broker.publish "a" #[it]
+  expect (catch: broker.publish "a" #[2]) is CapacityError
+  first := subscriber.receive as PublishPacket
+  sleep --ms=60
+  subscriber.send (PubAckPacket --packet-id=first.packet-id)
+  subscriber.receive
+  barrier subscriber
+  broker.publish "a" #[2]
+  sleep --ms=60
+  expect (catch: broker.publish "a" #[3]) is CapacityError
+  sleep --ms=60
+  broker.publish "a" #[3]
+  expect-equals 1 broker.stats["dropped-messages"]
+  broker.close
+  broker.wait-closed
+
+// The budgets that all sessions share are also not only for offline clients.
+offline-messages-make-room:
+  [BrokerLimits --deliveries=3, BrokerLimits --payload-bytes=3].do: | limits/BrokerLimits |
+    listener := MemoryListener
+    broker := Broker listener --limits=limits
+    broker.start
+    ["offline", "other"].do:
+      offline := connect listener it
+      subscribe offline "$it/#"
+      offline.send DisconnectPacket
+      expect-null offline.receive
+    broker.publish "other/a" #[9]
+    2.repeat: broker.publish "offline/a" #[it]
+    online := connect listener "online" --clean
+    subscribe online "b"
+    // No client gets a message with QoS 0 at the expense of others.
+    broker.publish "b" #[7] --qos=0
+    expect-equals 1 broker.stats["dropped-messages"]
+    broker.publish "b" #[8]
+    message := online.receive as PublishPacket
+    expect-equals #[8] message.payload
+    expect-equals 2 broker.stats["dropped-messages"]
+    // An impossible message doesn't drop others.
+    if limits.payload-bytes == 3:
+      expect (catch: broker.publish "b" (ByteArray 4)) is CapacityError
+    expect-equals 2 broker.stats["dropped-messages"]
+    online.send (PubAckPacket --packet-id=message.packet-id)
+    barrier online
+    // The session with the most messages lost its newest one.
+    ["offline", "other"].do:
+      offline := connect listener it
+      message = offline.receive as PublishPacket
+      expect-equals (it == "other" ? #[9] : #[0]) message.payload
+      offline.send (PubAckPacket --packet-id=message.packet-id)
+      barrier offline
+    expect-equals 0 broker.stats["deliveries"]
+    broker.close
+    broker.wait-closed
 
 retained-filter-and-reference-counts:
   listener := MemoryListener
@@ -204,6 +270,8 @@ replacement-connection-replays-unacknowledged-data:
 main:
   with-timeout --ms=5_000:
     bounded-offline-delivery
+    only-working-subscribers-stop-publishers
+    offline-messages-make-room
     retained-filter-and-reference-counts
     malformed-client-does-not-stop-broker
     session-capacity-and-expiry
