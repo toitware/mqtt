@@ -10,6 +10,7 @@ flowchart TD
   Connection --> Reader
   Owner -->|complete or fail| Receipts[Operation receipts]
   Owner -->|accept complete message then ACK| Delivery[Bounded application inbox]
+  Delivery -.->|no room: stop reading| Reader
   App -->|receive| Delivery
 ```
 
@@ -26,6 +27,21 @@ Payload copying happens after admission capacity is obtained. Pending QoS 1 stat
 and its packet ID exist before the first write, so ACK timing cannot lose a receipt.
 The outgoing operation limit also reserves metadata for subscriptions and QoS 0.
 Restored subscriptions are separately bounded by the subscription limit.
+
+The reader charges a message to the application inbox before it hands the message to
+the owner. If there is no room, it waits, and TCP slows the broker down. So there is
+only one budget for incoming messages, plus the one message that the reader holds. The
+owner never waits for the application: it moves the message into the inbox, and only
+then writes the PUBACK. Other packets don't need room in the inbox. Closing and losing
+the connection wake the reader. Its message is dropped without an acknowledgement, like
+all packets of the old connection that weren't handled yet, and the broker sends it again.
+
+A paused reader can't see a PINGRESP. Therefore any packet counts as a sign of life, and
+so does the application taking a message. If neither happens for a keep-alive interval
+while the reader is paused, then the consumer is stuck. The first time, this is a
+connection failure like a missing PINGRESP. If the application hasn't taken a message by
+the time that a later connection is stuck as well, then the failure is terminal. That
+wakes a consumer that waits for an acknowledgement behind the unread messages.
 
 A connection failure is an event; an operation failure is a result. Retriable
 connection failures preserve accepted QoS 1 work. Invalid arguments fail the

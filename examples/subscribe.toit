@@ -8,10 +8,9 @@ main:
   client := mqtt.Client --connector=(mqtt.TcpConnector --host="localhost")
       --options=(mqtt.SessionOptions --client-id="display" --clean-session)
   client.start
-  try:
-    (client.subscribe "sensor/#").wait
-    while message := client.receive:
-      print "$message.topic: $message.payload.to-string"
-  finally:
+  defer:
     client.close --force
     client.wait-closed
+  (client.subscribe "sensor/#").wait
+  while message := client.receive:
+    print "$message.topic: $message.payload.to-string"
