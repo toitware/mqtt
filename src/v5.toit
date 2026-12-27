@@ -16,6 +16,7 @@ Programs that don't import this library don't contain any code for MQTT 5.
 */
 
 import io
+import log
 import tls
 import .authentication
 import .client as v3
@@ -169,6 +170,7 @@ class Client extends v3.Client:
       --max-incoming-bytes/int=(max 8_192 max-packet-size)
       --max-subscriptions/int=64
       --io-timeout/Duration=(Duration --s=10)
+      --logger/log.Logger=log.default
       --max-topic-aliases/int=0:
     if not 0 <= max-topic-aliases <= 0xffff: throw "INVALID_ARGUMENT"
     max-topic-aliases_ = max-topic-aliases
@@ -184,6 +186,7 @@ class Client extends v3.Client:
         --max-incoming-bytes=max-incoming-bytes
         --max-subscriptions=max-subscriptions
         --io-timeout=io-timeout
+        --logger=logger
         --wire_=(WireV5 --max-packet-size=max-packet-size)
 
   /**
@@ -191,8 +194,8 @@ class Client extends v3.Client:
 
   Use $(constructor --connector --options) to change the limits, or how the client connects.
   */
-  constructor --host/string --port/int?=null --options/SessionOptions:
-    return Client --connector=(TcpConnector --host=host --port=port) --options=options
+  constructor --host/string --port/int?=null --options/SessionOptions --logger/log.Logger=log.default:
+    return Client --connector=(TcpConnector --host=host --port=port) --options=options --logger=logger
 
   /**
   Constructs a client that connects to the $host with TLS. See $TcpConnector for the parameters.
@@ -202,8 +205,9 @@ class Client extends v3.Client:
   constructor.tls --host/string --port/int?=null --options/SessionOptions
       --root-certificates/List=[]
       --server-name/string?=null
-      --certificate/tls.Certificate?=null:
-    return Client --options=options
+      --certificate/tls.Certificate?=null
+      --logger/log.Logger=log.default:
+    return Client --options=options --logger=logger
         --connector=TcpConnector --secure
             --host=host
             --port=port

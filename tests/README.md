@@ -27,6 +27,7 @@ Each named function describes a behavior. Files group behaviors by boundary:
   and background storage failure terminating the broker lifetime.
 - `retry-out-of-memory-test`: trying again while the heap is full.
 - `qos-2-test`: both directions of the handshake, interrupted after each step.
+- `log-test`: what the client and the broker log, and that nobody can forge a line.
 - `wire-v5-test`, `client-v5-test`, `broker-v5-test`: the same boundaries for MQTT 5. The
   expected bytes in `wire-v5-test` are written by hand, following the specification.
 - `tree-shaking.toit`: programs for MQTT 3.1.1 don't contain code for MQTT 5.

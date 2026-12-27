@@ -9,6 +9,7 @@ Programs that only import the `mqtt.broker` library don't contain any code for M
 */
 
 import io
+import log
 import .authentication
 import .broker as v3
 import .broker-state
@@ -70,11 +71,13 @@ class Broker extends v3.Broker:
       --store/PayloadStore=MemoryPayloadStore
       --authenticate/Lambda?=null
       --authentication/Map={:}
-      --max-topic-aliases/int=0:
+      --max-topic-aliases/int=0
+      --logger/log.Logger=log.default:
     if not 0 <= max-topic-aliases <= 0xffff: throw "INVALID_ARGUMENT"
     max-topic-aliases_ = max-topic-aliases
     authentication_ = authentication
     super listener --limits=limits --store=store --authenticate=authenticate
+        --logger=logger
         --wire_=(NegotiatingWire_ --max-packet-size=limits.packet-bytes)
         --shared_=SharedSubscriptions
 

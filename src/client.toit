@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 import io
+import log
 import tls
 import .client-state
 import .completion
@@ -55,6 +56,7 @@ class Client:
   connection_/PacketConnection_? := null
   connected-since_/int? := null
   dropped-messages_/int := 0
+  logger_/log.Logger
   /**
   The operation that was taken from the queue, but isn't in $pending_ yet.
 
@@ -85,6 +87,8 @@ class Client:
   By default, the byte limits are 8 KB, but always large enough for the largest packet. The
     client also drops messages that are larger than $max-incoming-bytes.
 
+  The $logger gets messages when the client connects, loses its connection, or drops a message.
+
   The $wire_ is for the clients of other protocol versions.
   */
   constructor --connector/Connector --options/SessionOptions
@@ -95,6 +99,7 @@ class Client:
       --max-incoming-bytes/int=(max 8_192 max-packet-size)
       --max-subscriptions/int=64
       --io-timeout/Duration=(Duration --s=10)
+      --logger/log.Logger=log.default
       --wire_/Wire?=null:
     if options.max-pending > 65_000 or max-subscriptions < 1 or max-subscriptions > 256 or io-timeout.in-us <= 0:
       throw "INVALID_ARGUMENT"
@@ -105,6 +110,7 @@ class Client:
     connector_ = connector
     options_ = options
     retry_ = retry
+    logger_ = logger.with-name "mqtt"
     this.wire_ = wire_ or (Wire --max-packet-size=max-packet-size --skips-large-messages)
     state_ = ClientState_ options.max-pending max-pending-bytes max-incoming max-incoming-bytes
     timeout_ = io-timeout
@@ -117,8 +123,8 @@ class Client:
 
   Use $(constructor --connector --options) to change the limits, or how the client connects.
   */
-  constructor --host/string --port/int?=null --options/SessionOptions:
-    return Client --connector=(TcpConnector --host=host --port=port) --options=options
+  constructor --host/string --port/int?=null --options/SessionOptions --logger/log.Logger=log.default:
+    return Client --connector=(TcpConnector --host=host --port=port) --options=options --logger=logger
 
   /**
   Constructs a client that connects to the $host with TLS. See $TcpConnector for the parameters.
@@ -128,8 +134,9 @@ class Client:
   constructor.tls --host/string --port/int?=null --options/SessionOptions
       --root-certificates/List=[]
       --server-name/string?=null
-      --certificate/tls.Certificate?=null:
-    return Client --options=options
+      --certificate/tls.Certificate?=null
+      --logger/log.Logger=log.default:
+    return Client --options=options --logger=logger
         --connector=TcpConnector --secure
             --host=host
             --port=port
@@ -349,6 +356,7 @@ class Client:
     // Nobody catches an exception of this task. It would end the program.
     failure := catch: terminal = run-attempts_
     if failure: terminal = failure
+    if terminal: retry-out-of-memory_: logger_.error "client failed" --tags={"error": terminal}
 
   /** Connects until the client is closed. Returns the failure if it can't connect anymore. */
   run-attempts_ -> any:
@@ -371,6 +379,7 @@ class Client:
       if bookkeeping-failure: return bookkeeping-failure
       attempt++
       if not delay: return failure
+      retry-out-of-memory_: logger_.warn "not connected" --tags={"error": failure, "retry-in": delay}
       retry-out-of-memory_: sleep delay
     return null
 
@@ -391,6 +400,7 @@ class Client:
     prepare-session_ --had-session=ack.session-present
     start-reader_ connection state_.connect
     state_.set-online
+    retry-out-of-memory_: logger_.info "connected" --tags={"session-present": ack.session-present}
     exchange-packets_ connection (KeepAlive_ keep-alive connected-since_)
     connection.write DisconnectPacket
 
@@ -590,6 +600,7 @@ class Client:
       return acknowledge_ packet --qos=(packet as PublishPacket).qos connection
     else if packet is SkippedMessagePacket:
       dropped-messages_++
+      retry-out-of-memory_: logger_.warn "dropped a message that is too large"
       return acknowledge_ packet --qos=(packet as SkippedMessagePacket).qos connection
     else if packet is PubRelPacket:
       is-known := state_.release-message packet.packet-id

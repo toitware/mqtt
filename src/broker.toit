@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 import io
+import log
 import .broker-state
 import .completion
 import .errors
@@ -77,6 +78,7 @@ class Broker:
   /** The task that accepts clients. */
   acceptor_/Task? := null
   authenticate_/Lambda?
+  logger_/log.Logger
 
   /**
   Constructs a broker. It doesn't accept clients before the call to $start.
@@ -86,11 +88,13 @@ class Broker:
   A client gets the session, and thus the messages, of its $ConnectPacket.client-id. If there is
     an $authenticate lambda, then the session belongs to the username, and the broker refuses
     clients with a different one. All clients can publish and subscribe to all topics.
+  The $logger gets messages when clients connect or fail, and when the broker fails.
   The $wire_ and the $shared_ subscriptions are for brokers of other protocol versions.
   */
   constructor listener/Listener --limits/BrokerLimits=BrokerLimits
       --store/PayloadStore=MemoryPayloadStore
       --authenticate/Lambda?=null
+      --logger/log.Logger=log.default
       --wire_/Wire?=null
       --shared_/SharedSubscriptions?=null:
     listener_ = listener
@@ -99,6 +103,7 @@ class Broker:
     tasks_ = BrokerTasks_ limits.connections
     this.wire_ = wire_ or (Wire --max-packet-size=limits.packet-bytes)
     authenticate_ = authenticate
+    logger_ = logger.with-name "mqtt.broker"
 
   /** Starts accepting clients. Observe its lifetime with wait-closed. */
   start -> none:
@@ -174,6 +179,9 @@ class Broker:
       retry-out-of-memory_: tasks_.wait
       cleanup-failure := retry-out-of-memory_: state_.close
       retry-out-of-memory_: lifetime_.complete --failure=(tasks_.failure or cleanup-failure)
+      if tasks_.failure or cleanup-failure:
+        retry-out-of-memory_:
+          logger_.error "broker failed" --tags={"error": tasks_.failure or cleanup-failure}
 
   /**
   Accepts clients until the broker or the listener is closed.
@@ -230,8 +238,12 @@ class Broker:
       if detach-failure: failure = detach-failure
     if client.writer-failure is StorageError: failure = client.writer-failure
     if failure is StorageError: retry-out-of-memory_: stop_ --reason=failure
-    if failure and not tasks_.stopping: retry-out-of-memory_: tasks_.report failure
+    is-reported := failure and not tasks_.stopping
+    if is-reported: retry-out-of-memory_: tasks_.report failure
     retry-out-of-memory_: tasks_.remove client
+    if is-reported:
+      retry-out-of-memory_:
+        logger_.info "client failed" --tags={"client": client.printable-id, "error": failure}
 
   // The following methods are the differences between the versions of the protocol. The
   // broker in 'v5-broker.toit' overrides them.
@@ -285,6 +297,7 @@ class Broker:
         packet := connection.read --expected-kind=ConnectPacket.TYPE
         if not packet: throw (ConnectionError "CONNECTION_CLOSED" null)
         request = packet as ConnectPacket
+        client.id = request.client-id
         connection.wire = wire-for_ request
         authorize_ request connection
       client.attachment = state_.attach request connection Time.monotonic-us
@@ -293,12 +306,17 @@ class Broker:
       refusal := refusal_ request failure
       // The client might be gone. The first failure is the interesting one.
       if refusal: catch: connection.write refusal
-      if failure is NotAuthorizedError_: return
+      if failure is NotAuthorizedError_:
+        retry-out-of-memory_: logger_.info "client not authorized" --tags={"client": client.printable-id}
+        return
       throw failure
 
     // The session has a copy.
     request.last-will = null
     session := client.attachment.session
+    // The broker might have chosen it.
+    client.id = session.id
+    retry-out-of-memory_: logger_.debug "client connected" --tags={"client": client.printable-id}
     generation := client.attachment.generation
 
     connection.write (connack_ request client.attachment connection)
@@ -365,6 +383,7 @@ class Broker:
 /** The state of the task that serves a client. */
 class ServedClient_:
   connection/PacketConnection_
+  id/string? := null
   is-started/bool := false
   attachment/Attachment_? := null
   /** Whether the client disconnected on its own, and doesn't want its will to be published. */
@@ -373,6 +392,10 @@ class ServedClient_:
   writer/Task? := null
   writer-failure/any := null
   constructor .connection:
+
+  /** The identifier of the client for logs. A client must not be able to forge lines of the log. */
+  printable-id -> string?:
+    return id and (id.to-byte-array.any: it < ' ' or it == 0x7f) ? "(not printable)" : id
 
 class NotAuthorizedError_ extends MqttError:
   constructor:

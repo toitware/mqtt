@@ -52,7 +52,8 @@ all three; `--max-pending-bytes`, `--max-incoming-bytes`, and `--max-incoming` s
 limits of the queues. The client skips messages that are larger than a limit, and counts them in
 `dropped-messages`. With MQTT 5, the broker already does that for the packet size.
 
-`connection-state` and `last-connection-error` expose recovery diagnostics without
+The client and the broker log to the default logger. Use `--logger` for a different one. They never
+log passwords or messages. `connection-state` and `last-connection-error` expose recovery diagnostics without
 consuming failures or running callbacks. Transient connection failures retry with capped exponential delays. A stable
 connection resets the delay history. Protocol errors and authentication refusal
 are terminal; a broker's SERVER_UNAVAILABLE response can retry. Configure
