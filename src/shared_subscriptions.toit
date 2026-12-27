@@ -41,9 +41,9 @@ class SharedSubscriptions:
   static validate filter/string -> none:
     if not filter.starts-with PREFIX_: return
     group-end := filter.index-of "/" PREFIX_.size
-    if group-end <= PREFIX_.size or group-end == filter.size - 1: throw "invalid shared subscription"
+    if group-end <= PREFIX_.size or group-end == filter.size - 1: throw "INVALID_ARGUMENT"
     group := filter[PREFIX_.size..group-end]
-    if group.contains "+" or group.contains "#": throw "invalid shared subscription"
+    if group.contains "+" or group.contains "#": throw "INVALID_ARGUMENT"
 
   add session/BrokerSession_ filter/string -> none:
     share := shares_.get filter --init=:
@@ -61,12 +61,19 @@ class SharedSubscriptions:
 
   Adds a list with the session and its delivery to the $recipients.
   The $has-room block returns whether a session can take one more message.
+  If no session of a group has room, then throws if the message has QoS 1 or 2. Otherwise the
+    group doesn't get the message. Returns the number of these groups.
   */
-  add-recipients message/StoredMessage_ recipients/List [has-room] -> none:
+  add-recipients message/StoredMessage_ recipients/List [has-room] -> int:
+    dropped := 0
     shares_.do: | filter/string share/Share_ |
       if matches share.filter message.topic:
-        recipient := choose_ filter share message has-room
+        recipient := choose_ filter share message has-room --if-full=: | qos/int |
+          if qos > 0: throw (CapacityError "queued deliveries")
+          dropped++
+          null
         if recipient: recipients.add recipient
+    return dropped
 
   /**
   Finds another session for a shared message whose session ended before it was acknowledged.
@@ -80,19 +87,16 @@ class SharedSubscriptions:
     if delivery.qos == 2 and delivery.sent-generation != -1: return null
     return choose_ delivery.share share delivery.message has-room --if-full=: null
 
-  static choose_ filter/string share/Share_ message/StoredMessage_ [has-room] -> List?:
-    return choose_ filter share message has-room --if-full=: throw (CapacityError "queued deliveries")
-
+  /** Calls $if-full with the highest QoS if there are only sessions without room. */
   static choose_ filter/string share/Share_ message/StoredMessage_ [has-room] [--if-full] -> List?:
     offline/List? := null
-    is-full := false
+    full-qos := -1
     share.do: | session/BrokerSession_ |
       subscription/Subscription_ := session.subscriptions[filter]
       qos := min message.qos subscription.qos
       if qos == 0 and not session.connection: continue.do
       if not has-room.call session:
-        // Like for other subscriptions, a message with QoS 0 can be dropped.
-        if qos > 0: is-full = true
+        full-qos = max full-qos qos
         continue.do
       recipient := [
         session,
@@ -104,5 +108,5 @@ class SharedSubscriptions:
       // Prefer sessions that can handle the message now.
       if session.connection: return recipient
       if not offline: offline = recipient
-    if offline or not is-full: return offline
-    return if-full.call
+    if offline or full-qos < 0: return offline
+    return if-full.call full-qos

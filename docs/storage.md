@@ -12,16 +12,18 @@ stored payload bytes, encoded packet bytes, topic bytes, and client ID bytes.
 The properties of MQTT 5 messages are stored in front of the payload, and count as part of it.
 Zero-length payloads still consume delivery/retained/session slots. There is no
 unbounded offline queue. At capacity, subscriptions receive a failed SUBACK, new
-sessions are refused, or a publisher is disconnected without PUBACK. Wills that
+sessions are refused, or a publisher is disconnected without PUBACK. Clients that use
+MQTT 5 stay connected, and get a PUBACK or PUBREC with an error instead. Wills that
 cannot be routed within capacity increment `stats["dropped-wills"]`. A message that a
 full subscriber would get with QoS 0 is dropped for this subscriber, and increments
-`stats["dropped-messages"]`.
+`stats["dropped-messages"]`. So do messages that are larger than the packets that an MQTT 5
+client accepts.
 
 So one persistent session that is full stops all publishers with QoS 1 or 2 that it is
 subscribed to. A full session table keeps new clients away until a session expires. If
 you don't trust all clients, use authentication, and a short `--session-expiry`.
 
-A packet can subscribe to at most 64 filters, and only the first 64 user properties of a
+A packet can subscribe to at most 64 filters, even if a session can have more, and only the first 64 user properties of a
 packet are used. They need more memory than their encoding.
 
 These are logical budgets, not a claim that the process fits in exactly
@@ -29,8 +31,8 @@ These are logical budgets, not a claim that the process fits in exactly
 packet being read and written per active connection, and temporary codec copies.
 Start with the default four connections, 4 KiB packets, and 32 KiB payload store;
 measure the complete application on the target ESP32 and lower the limits as needed.
-Disconnected sessions expire lazily on the next connection or when
-`expire-sessions` is called. A full table never silently evicts unexpired sessions.
+In the broker for MQTT 3.1.1, disconnected sessions expire on the next connection or when
+`expire-sessions` is called. The broker for MQTT 5 has a timer. A full table never silently evicts unexpired sessions.
 
 For SD-backed storage, implement the four methods of `PayloadFiles` using the
 chosen filesystem, scoped to a fresh directory owned by the broker. Construct:

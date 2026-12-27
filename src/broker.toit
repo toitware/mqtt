@@ -224,6 +224,8 @@ class Broker:
   refusal_ request/ConnectPacket? failure/any -> ConnAckPacket?:
     if failure is UnsupportedVersionError:
       return ConnAckPacket --return-code=ConnAckPacket.UNACCEPTABLE-PROTOCOL-VERSION
+    if failure is IdentifierError:
+      return ConnAckPacket --return-code=ConnAckPacket.IDENTIFIER-REJECTED
     if failure is NotAuthorizedError_:
       return ConnAckPacket --return-code=ConnAckPacket.NOT-AUTHORIZED
     return null
@@ -253,7 +255,8 @@ class Broker:
       attachment = state_.attach request connection Time.monotonic-us
     if failure:
       refusal := refusal_ request failure
-      if refusal: connection.write refusal
+      // The client might be gone. The first failure is the interesting one.
+      if refusal: catch: connection.write refusal
       if failure is NotAuthorizedError_: return
       throw failure
 
@@ -271,10 +274,11 @@ class Broker:
         state_.detach session generation Time.monotonic-us --graceful=(graceful or tasks_.stopping)
       if writer-failure is StorageError: failure = writer-failure
       if failure is StorageError: retry-out-of-memory_: stop_ --reason=failure
-    defer: | is-exception exception |
-      if is-exception: farewell_ request connection exception.value
 
     connection.write (connack_ request attachment connection)
+    // Not before CONNACK, which must be the first packet.
+    defer: | is-exception exception |
+      if is-exception: farewell_ request connection exception.value
     writer = task --background::
       writer-failure = catch:
         write-deliveries_ session generation connection
@@ -287,9 +291,9 @@ class Broker:
       if not packet: return
       if packet is DisconnectPacket:
         // Any other reason code of an MQTT 5 client asks for its will to be published.
-        graceful = (packet as DisconnectPacket).reason-code == 0
         expiry := packet.properties ? packet.properties[Properties.SESSION-EXPIRY] : null
         if expiry: state_.set-expiry session generation expiry
+        graceful = (packet as DisconnectPacket).reason-code == 0
         return
       answer := handle-packet_ packet request session generation connection
       if answer: connection.write answer

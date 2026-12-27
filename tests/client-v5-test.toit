@@ -369,6 +369,67 @@ authentication-exchange:
   expect-equals "AUTHENTICATION_FAILED" failure.kind
   expect-equals failure (catch: receipt.wait)
 
+// Only messages have to wait for the broker.
+other-operations-overtake-waiting-messages:
+  scenario := Scenario --connections=2
+  defer: scenario.close
+  peer := scenario.peer
+  scenario.accept --properties={Properties.RECEIVE-MAXIMUM: 1}
+  client := scenario.client
+  receipts := List 2: client.publish "a" #[it]
+  client.publish "a" #[9] --qos=0
+  subscription := client.subscribe "f"
+  first := peer.receive as PublishPacket
+  request := peer.receive as SubscribePacket
+  peer.send (SubAckPacket --packet-id=request.packet-id --qos=[1])
+  subscription.wait
+  // The same after reconnecting, when the client has to send operations again.
+  subscription = client.subscribe "g"
+  peer.receive
+  peer.close
+  peer = scenario.peers[1]
+  peer.accept --session-present --properties=(Properties.from-map {Properties.RECEIVE-MAXIMUM: 1})
+  expect-equals first.packet-id (peer.receive as PublishPacket).packet-id
+  request = peer.receive as SubscribePacket
+  peer.send (SubAckPacket --packet-id=request.packet-id --qos=[1])
+  subscription.wait
+  peer.send (PubAckPacket --packet-id=first.packet-id)
+  // Messages stay in order.
+  second := peer.receive as PublishPacket
+  expect-equals #[1] second.payload
+  peer.send (PubAckPacket --packet-id=second.packet-id)
+  expect-equals #[9] (peer.receive as PublishPacket).payload
+  receipts.do: it.wait
+
+rejected-message-with-qos-2:
+  scenario := Scenario
+  defer: scenario.close
+  peer := scenario.peer
+  scenario.accept --properties={Properties.RECEIVE-MAXIMUM: 1}
+  rejected := scenario.client.publish "a" #[1] --qos=2
+  accepted := scenario.client.publish "a" #[2] --qos=2
+  last := scenario.client.publish "a" #[3] --qos=2
+  peer.send (PubRecPacket --packet-id=peer.receive.packet-id --reason-code=ReasonCode.QUOTA-EXCEEDED)
+  expect-equals ReasonCode.QUOTA-EXCEEDED (catch: rejected.wait).code
+  // The message counts as unacknowledged until the end of the handshake.
+  id := (peer.receive as PublishPacket).packet-id
+  peer.send (PubRecPacket --packet-id=id)
+  expect peer.receive is PubRelPacket
+  peer.send (PublishPacket "b" #[] --qos=1 --retain=false --packet-id=9)
+  expect peer.receive is PubAckPacket
+  peer.send (PubCompPacket --packet-id=id)
+  accepted.wait
+  expect-equals #[3] (peer.receive as PublishPacket).payload
+  expect-not last.is-complete
+
+invalid-shared-filter-only-fails-the-caller:
+  scenario := Scenario
+  defer: scenario.close
+  scenario.accept
+  ["\$share/g", "\$share//a", "\$share/+/a"].do: | filter/string |
+    expect-equals "INVALID_ARGUMENT" (catch: scenario.client.subscribe filter)
+  expect-equals "online" scenario.client.connection-state
+
 main:
   with-timeout --ms=10_000:
     messages-have-properties
@@ -389,3 +450,6 @@ main:
     will-has-properties
     topic-aliases
     authentication-exchange
+    other-operations-overtake-waiting-messages
+    rejected-message-with-qos-2
+    invalid-shared-filter-only-fails-the-caller

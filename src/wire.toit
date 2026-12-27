@@ -30,6 +30,9 @@ class Wire:
   */
   static MAX-TOPICS ::= 64
 
+  /** The size of the largest packet that is possible: the largest body, and its header. */
+  static UNLIMITED ::= MAX-VARINT + 5
+
   /** The largest packet that this codec accepts. */
   max-packet-size/int
 
@@ -344,7 +347,8 @@ class Wire:
 
   validate-credentials_ packet/ConnectPacket -> none:
     if packet.password and not packet.username: throw "password without username"
-    validate-string packet.client-id --allow-empty=packet.clean-session
+    if packet.client-id == "" and not packet.clean-session: throw (IdentifierError "empty")
+    validate-string packet.client-id --allow-empty
 
   validate-return-code_ code/int -> none:
     if not 0 <= code <= 5: throw "connack return code"

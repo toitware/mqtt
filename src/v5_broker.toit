@@ -97,7 +97,9 @@ class Broker extends v3.Broker:
   wire-for_ request/ConnectPacket -> Wire:
     if not request.properties: return (wire_ as NegotiatingWire_).v3
     wire := BrokerWire_ --max-packet-size=limits_.packet-bytes
-        --max-outgoing-size=(request.properties[Properties.MAXIMUM-PACKET-SIZE] or limits_.packet-bytes)
+        // Without this property there is no limit. Packets can be a bit larger than the ones that
+        // the broker accepts, because they can have more properties, and no topic alias.
+        --max-outgoing-size=(request.properties[Properties.MAXIMUM-PACKET-SIZE] or Wire.UNLIMITED)
     if max-topic-aliases_ > 0:
       wire.aliases = TopicAliases --max-incoming=max-topic-aliases_ --max-topic-size=limits_.topic-bytes
       wire.aliases.max-outgoing =
@@ -107,6 +109,8 @@ class Broker extends v3.Broker:
   authorize_ request/ConnectPacket connection/PacketConnection_ -> none:
     method := request.properties and request.properties[Properties.AUTHENTICATION-METHOD]
     if not method:
+      if request.properties and request.properties[Properties.AUTHENTICATION-DATA]:
+        throw (ProtocolError "authentication data without method")
       if not authenticate_ and not authentication_.is-empty: throw v3.NotAuthorizedError_
       super request connection
       return
@@ -123,6 +127,8 @@ class Broker extends v3.Broker:
 
   handle-packet_ packet/Packet request/ConnectPacket session/BrokerSession_ generation/int
       connection/PacketConnection_ -> Packet?:
+    if packet is PublishPacket and packet.properties and packet.properties[Properties.SUBSCRIPTION-ID]:
+      throw (ProtocolError "subscription identifier from a client")
     if packet is not AuthPacket: return super packet request session generation connection
     authentication/ClientAuthentication_? := connection.authentication
     if not authentication: throw (ProtocolError "unexpected AUTH")
@@ -150,7 +156,8 @@ class Broker extends v3.Broker:
         }
 
   refusal_ request/ConnectPacket? failure/any -> ConnAckPacket?:
-    // There is no request if it was invalid. Only MQTT 5 has violations with their own code.
+    // There is no request if it was invalid. Only MQTT 5 has violations with their own code. An
+    // invalid client ID can only be the reason for MQTT 3.1.1.
     is-v5 := request ? request.properties != null : failure is ViolationError
     if not is-v5: return super request failure
     code := failure is v3.NotAuthorizedError_

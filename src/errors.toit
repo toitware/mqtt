@@ -20,6 +20,11 @@ class UnsupportedVersionError extends ProtocolError:
   constructor level/int:
     super "unsupported protocol level $level"
 
+/** A client identifier that the broker doesn't accept. */
+class IdentifierError extends ProtocolError:
+  constructor reason/string:
+    super "client identifier: $reason"
+
 /** A failure of one connection attempt. */
 class ConnectionError extends MqttError:
   constructor origin/string cause:

@@ -173,7 +173,7 @@ monitor BrokerState_:
   attach request/ConnectPacket connection/PacketConnection_ now/int -> Attachment_:
     expire_ now
     id := request.client-id
-    if id.size > limits_.client-id-bytes: throw (CapacityError "client identifier")
+    if id.size > limits_.client-id-bytes: throw (IdentifierError "too long")
     if id == "":
       while true:
         // Nobody must be able to guess the identifier, and take over the session.
@@ -254,7 +254,7 @@ monitor BrokerState_:
     session.will = null
     defer: pool_.release will.key
     if not publish: return
-    failure := catch: route_ will null now
+    failure := catch: route_ will null now --publisher=session
     if failure:
       if failure is not CapacityError: throw failure
       // A disconnected publisher cannot retry its will. This loss is observable.
@@ -322,11 +322,11 @@ monitor BrokerState_:
         continue.do
       recipients.add [session, delivery]
     if shared_:
-      shared_.add-recipients message recipients: | session/BrokerSession_ |
+      dropped-messages += shared_.add-recipients message recipients: | session/BrokerSession_ |
         // The session might already receive this message for another subscription.
         added := 0
         recipients.do: if identical it[0] session: added++
-        session.deliveries.size + added < limits_.queued-per-session
+        (has-room_ session --others=recipients.size) and session.deliveries.size + added < limits_.queued-per-session
     if delivery-count_ + recipients.size > limits_.deliveries: throw (CapacityError "deliveries")
     old/StoredMessage_? := message.retain ? (retained_.get message.topic) : null
     keep := message.retain and message.payload-size > 0
@@ -447,6 +447,7 @@ monitor BrokerState_:
   /** Releases a message that doesn't need an acknowledgment, or that the client can't $accept. */
   sent session/BrokerSession_ generation/int delivery/Delivery_ --accept/bool:
     if session.generation != generation: return
+    if not accept: dropped-messages++
     if (delivery.qos == 0 or not accept) and session.deliveries.contains delivery:
       remove-delivery_ session delivery
 

@@ -105,8 +105,9 @@ The `BrokerState_` has a field for it, which is null in a broker for MQTT 3.1.1.
 `tests/tree-shaking.toit` compiles MQTT 3.1.1 programs, and fails if they contain a method
 of these files.
 
-An operation that waits for the broker's receive maximum stays with the owner, in order.
-After a reconnect, the owner sends the pending operations again under the same limit.
+Messages with QoS 1 and 2 wait in the queue, in order, while the broker doesn't accept more of
+them (its receive maximum). Subscriptions, for example, can overtake them. After a reconnect,
+the owner sends the pending operations again under the same limit.
 
 Topic aliases belong to one connection, and only the codec knows them. Everybody else sees
 packets with complete topics. In the client only the owner encodes messages, and in the broker

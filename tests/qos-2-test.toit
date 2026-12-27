@@ -156,9 +156,41 @@ broker-sends:
     peer.send (PubCompPacket --packet-id=(peer.receive as PublishPacket).packet-id)
     expect-null peer.receive
 
+client-handles-answers:
+  peer := Peer
+  client := start-client [peer]
+  defer:
+    client.close --force
+    client.wait-closed
+  peer.accept
+  receipt := client.publish "a" #[1] --qos=2
+  id := (peer.receive as PublishPacket).packet-id
+  // The broker can repeat its answer.
+  2.repeat:
+    peer.send (PubRecPacket --packet-id=id)
+    expect-equals id (peer.receive as PubRelPacket).packet-id
+  peer.send (PubCompPacket --packet-id=id)
+  receipt.wait
+
+connect-refused:
+  refused := : | listener/MemoryListener id/string clean/bool |
+    peer := Peer
+    listener.add peer.client-link
+    // The client can't encode the invalid packet.
+    flags := clean ? 2 : 0
+    peer.send-bytes #[0x10, 12 + id.size, 0, 4, 'M', 'Q', 'T', 'T', 4, flags, 0, 0, 0, id.size] + id.to-byte-array
+    code := (peer.receive as ConnAckPacket).return-code
+    expect-null peer.receive
+    code
+  with-broker --limits=(BrokerLimits --client-id-bytes=5): | listener _ |
+    expect-equals ConnAckPacket.IDENTIFIER-REJECTED (refused.call listener "" false)
+    expect-equals ConnAckPacket.IDENTIFIER-REJECTED (refused.call listener "123456" true)
+
 main:
   with-timeout --ms=10_000:
     client-publishes
     client-receives
     broker-receives
     broker-sends
+    client-handles-answers
+    connect-refused

@@ -40,7 +40,14 @@ class Client:
   resend_/Deque := Deque
   /** The number of publishes of this connection that the broker hasn't completely acknowledged. */
   in-flight_/int := 0
-  next-id_/int := 1
+  /**
+  The next packet identifier.
+
+  Starts at a random one. The broker might still have the session of an earlier client with the
+    same ID, for example from before a restart. If that client was interrupted while it sent a
+    message with QoS 2, then the broker would ignore a new message with the same identifier.
+  */
+  next-id_/int := 1 + (random 0xffff)
   started_/bool := false
   owner_/Task? := null
   reader_/Task? := null
@@ -388,18 +395,19 @@ class Client:
         connection.write PingReqPacket
         keepalive.wrote Time.monotonic-us --ping
 
-      is-resend := not resend_.is-empty
-      operation/Operation_? := is-resend ? resend_.first : unsent_
+      resend := next-resend_
+      operation/Operation_? := resend ? resend_[resend] : unsent_
       if operation and can-send_ operation:
         send-operation_ operation connection
-        if is-resend: resend_.remove-first
+        if resend: resend_.remove --at=resend
         else: unsent_ = null
         keepalive.wrote Time.monotonic-us
         continue
 
       event := state_.next
           --deadline=(keepalive.next-deadline --paused=state_.paused)
-          --packets-only=(operation != null)
+          --operations=(not unsent_)
+          --publishes=(resend_.is-empty and in-flight_ < receive-maximum_)
       if event is Operation_:
         unsent_ = event
       else if event is PacketEvent_:
@@ -439,6 +447,11 @@ class Client:
   /** Whether the broker accepts the $operation now, or only after more acknowledgments. */
   can-send_ operation/Operation_ -> bool:
     return not is-acknowledged-publish_ operation or in-flight_ < receive-maximum_
+
+  /** The index of the next operation in $resend_ that can be sent now, or null. */
+  next-resend_ -> int?:
+    resend_.size.repeat: if can-send_ resend_[it]: return it
+    return null
 
   static is-acknowledged-publish_ operation/Operation_ -> bool:
     return operation.packet is PublishPacket and (operation.packet as PublishPacket).qos > 0
@@ -569,6 +582,10 @@ class Client:
         operation.packet = PubRelPacket --packet-id=packet.packet-id
         connection.write operation.packet
         return true
+    else if sent is PubRelPacket and packet is PubRecPacket:
+      // The broker didn't notice that we already answered.
+      connection.write sent
+      return true
     else if sent is PubRelPacket:
       // If the broker doesn't know the identifier, then it has already completed the message.
       if packet is not PubCompPacket: throw (ProtocolError "expected PUBCOMP")

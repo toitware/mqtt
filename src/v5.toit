@@ -28,6 +28,7 @@ import .properties
 import .reason
 import .retry
 import .session-options as v3
+import .shared-subscriptions
 import .topic-aliases
 import .topic-qos
 import .wire-v5
@@ -217,6 +218,7 @@ class Client extends v3.Client:
       --id/int?=null -> Receipt:
     if not 0 <= retain-handling <= 2: throw "INVALID_ARGUMENT"
     if id and not 1 <= id <= 0xfff_ffff: throw "INVALID_ARGUMENT"
+    SharedSubscriptions.validate filter
     if not receive-own and filter.starts-with "\$share/": throw "INVALID_ARGUMENT"
     options := retain-handling << 4
     if not receive-own: options |= NO-LOCAL_

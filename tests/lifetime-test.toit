@@ -67,6 +67,10 @@ main:
   busy.wrote 1_000_000 --ping
   busy.read 1_800_000
   expect-not (busy.ping-expired 2_000_000)
+  // The broker doesn't have to know that its answer is delayed. It needs another ping.
+  expect-equals 2_000_000 busy.next-deadline
+  expect (busy.ping-due 2_000_000)
+  busy.wrote 2_000_000 --ping
   expect-equals 2_800_000 busy.next-deadline
   expect (busy.ping-expired 2_800_000)
 

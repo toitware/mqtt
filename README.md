@@ -133,11 +133,11 @@ main:
 ```
 
 The broker bounds connections, persistent sessions, subscriptions, queues, retained
-messages, wills, and payload bytes. It disconnects a publisher without PUBACK when
+messages, wills, and payload bytes. It disconnects an MQTT 3.1.1 publisher without PUBACK when
 it cannot accept its message. It supports an optional authentication predicate,
 per-connection handshake/write/idle timeouts, and session expiry. Invalid and slow
 clients are isolated. Storage failure terminates the broker lifetime. `stats`
-reports resource usage, client failures, and wills dropped because capacity was
+reports resource usage, client failures, and wills and QoS 0 messages dropped because capacity was
 exhausted.
 
 The broker in `mqtt.v5-broker` accepts MQTT 5 and MQTT 3.1.1 clients at the same time, and

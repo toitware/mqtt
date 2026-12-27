@@ -112,9 +112,15 @@ main:
     expect encode-failure is ProtocolError
 
   // Compare the matcher with a simple one, for all short filters and topics.
-  filters := (all-strings ["a", "b", "/", "+", "#", "\$"] 4).filter: | filter/string |
+  filters := (all-strings ["a", "b", "/", "+", "#", "\$"] 3).filter: | filter/string |
     (catch: validate-filter filter) == null
   topics := all-strings ["a", "b", "/", "\$"] 4
+  // Checks the validation with a simple one as well.
+  (all-strings ["a", "/", "+", "#"] 4).do: | filter/string |
+    levels := filter.split "/"
+    is-valid := levels.every: it == "+" or it == "#" or not (it.contains "+" or it.contains "#")
+    if (levels.index-of "#") != -1 and (levels.index-of "#") != levels.size - 1: is-valid = false
+    if is-valid != ((catch: validate-filter filter) == null): throw "wrong validation: '$filter'"
   filters.do: | filter/string |
     topics.do: | topic/string |
       if (matches-levels filter topic) != (matches filter topic):

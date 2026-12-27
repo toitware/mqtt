@@ -580,8 +580,141 @@ first-packet-must-be-connect:
     expect-null peer.receive
     expect (broker.stats["last-client-error"]) is ProtocolError
 
+// Packets get larger when the broker forwards them.
+forwarded-messages-can-exceed-the-packet-limit:
+  with-broker --limits=(BrokerLimits --packet-bytes=100): | listener broker/Broker |
+    peer := connect listener "x"
+    subscribe peer (TopicQos "a") --id=5
+    old := connect-v3 listener "old"
+    payload := ByteArray 93
+    packet := PublishPacket "a" payload --qos=1 --retain=false --packet-id=1
+    expect-equals 100 ((Wire --max-packet-size=100).encode packet).size
+    old.send packet
+    expect old.receive is PubAckPacket
+    expect-equals payload (receive-publish peer).payload
+    small := connect listener "small" --properties={Properties.MAXIMUM-PACKET-SIZE: 50}
+    subscribe small (TopicQos "a")
+    broker.publish "a" payload[..60]
+    barrier small
+    expect-equals 1 broker.stats["dropped-messages"]
+
+overlapping-subscriptions:
+  with-broker: | listener broker/Broker |
+    peer := connect listener "x"
+    subscribe peer (TopicQos "a/#" --max-qos=0) --id=1
+    subscribe peer (TopicQos "a/b" --max-qos=1) --id=2
+    broker.publish "a/b" #[1]
+    message := receive-publish peer
+    expect-equals 1 message.qos
+    ids := message.properties[Properties.SUBSCRIPTION-ID]
+    expect (ids.size == 2 and ids.contains 1 and ids.contains 2)
+    barrier peer
+
+shared-messages-with-qos-0:
+  with-broker --limits=(BrokerLimits --queued-per-session=1): | listener broker/Broker |
+    expiry := {Properties.SESSION-EXPIRY: 100}
+    filter := TopicQos "\$share/group/a" --max-qos=0
+    peer := connect listener "x" --properties=expiry
+    peer.send (SubscribePacket [filter, TopicQos "b"] --packet-id=1)
+    peer.receive
+    broker.publish "b" #[1]
+    receive-publish peer --no-acknowledge
+    // The only member is full.
+    broker.publish "a" #[2]
+    expect-equals 1 broker.stats["dropped-messages"]
+    peer.send DisconnectPacket
+    expect-null peer.receive
+    // Nobody stores messages with QoS 0 for clients that are offline.
+    broker.publish "a" #[3]
+    expect-equals 1 broker.stats["deliveries"]
+
+shared-message-moves-before-it-was-sent:
+  with-broker: | listener broker/Broker |
+    filter := TopicQos "\$share/group/a" --max-qos=2 --options=0b1000
+    first := connect listener "first" --properties={Properties.RECEIVE-MAXIMUM: 1}
+    subscribe first filter
+    broker.publish "a" #[1]
+    receive-publish first --no-acknowledge
+    broker.publish "a" #[2] --qos=2 --retain
+    second := connect listener "second"
+    subscribe second filter
+    first.close
+    payloads := List 2:
+      message := receive-publish second
+      expect-equals (message.payload == #[2]) message.retain
+      if message.qos == 2:
+        second.send (PubRecPacket --packet-id=message.packet-id)
+      message.payload[0]
+    payloads.sort --in-place
+    expect-equals [1, 2] payloads
+
+// A client that comes back with MQTT 3.1.1 has normal filters.
+old-client-leaves-the-group:
+  with-broker: | listener broker/Broker |
+    filter := "\$share/group/a"
+    peer := connect listener "x" --properties={Properties.SESSION-EXPIRY: 100}
+    subscribe peer (TopicQos filter)
+    peer.close
+    old := Peer
+    listener.add old.client-link
+    old.send
+        ConnectPacket "x" --clean-session=false --username=null --password=null --keep-alive=Duration.ZERO
+            --last-will=null
+    expect (old.receive as ConnAckPacket).session-present
+    old.send (SubscribePacket [TopicQos filter] --packet-id=1)
+    old.receive
+    broker.publish "a" #[1]
+    barrier old
+
+sent-messages-do-not-expire:
+  with-broker: | listener broker/Broker |
+    peer := connect listener "x" --properties={Properties.SESSION-EXPIRY: 100}
+    subscribe peer (TopicQos "a")
+    broker.publish "a" #[1] --properties=(Properties --expiry=(Duration --s=1))
+    first := receive-publish peer --no-acknowledge
+    sleep --ms=1_100
+    peer.close
+    peer = connect listener "x" --properties={Properties.SESSION-EXPIRY: 100}
+    again := receive-publish peer
+    expect-equals first.packet-id again.packet-id
+    expect again.duplicate
+
+wills-follow-the-rules:
+  with-broker: | listener broker/Broker |
+    subscriber := connect listener "subscriber"
+    subscribe subscriber (TopicQos "status")
+    expiry := {Properties.SESSION-EXPIRY: 100}
+    will := LastWill "status" #[1] --qos=1
+    // A client can ask not to get its own messages.
+    peer := connect listener "x" --properties=expiry --will=will
+    subscribe peer (TopicQos "status" --options=0b100)
+    peer.close
+    receive-publish subscriber
+    peer = connect listener "x" --properties=expiry
+    barrier peer
+    // A protocol error publishes the will, even if it is in a DISCONNECT packet.
+    peer = connect listener "y" --will=will
+    peer.send (DisconnectPacket --properties=(Properties.from-map {Properties.SESSION-EXPIRY: 10}))
+    expect-equals ReasonCode.PROTOCOL-ERROR (peer.receive as DisconnectPacket).reason-code
+    receive-publish subscriber
+
+invalid-packets-of-clients:
+  with-broker --limits=(BrokerLimits --client-id-bytes=5): | listener _ |
+    peer := connect listener "x"
+    peer.send
+        PublishPacket "a" #[] --qos=0 --retain=false --packet-id=null
+            --properties=(Properties.from-map {Properties.SUBSCRIPTION-ID: [1]})
+    expect-equals ReasonCode.PROTOCOL-ERROR (peer.receive as DisconnectPacket).reason-code
+    peer = request listener "x" --properties={Properties.AUTHENTICATION-DATA: #[1]}
+    expect-equals ReasonCode.PROTOCOL-ERROR (peer.receive as ConnAckPacket).return-code
+    peer = request listener "123456"
+    expect-equals ReasonCode.CLIENT-ID-NOT-VALID (peer.receive as ConnAckPacket).return-code
+    // Not even the CONNACK packet fits. Nothing else may be the first packet.
+    peer = request listener "x" --properties={Properties.MAXIMUM-PACKET-SIZE: 5}
+    expect-null peer.receive
+
 main:
-  with-timeout --ms=20_000:
+  with-timeout --ms=50_000:
     connack-has-the-limits
     versions-exchange-messages
     properties-use-the-payload-budget
@@ -605,3 +738,11 @@ main:
     low-memory-does-not-stop-the-broker
     listener-can-recover
     first-packet-must-be-connect
+    forwarded-messages-can-exceed-the-packet-limit
+    overlapping-subscriptions
+    shared-messages-with-qos-0
+    shared-message-moves-before-it-was-sent
+    old-client-leaves-the-group
+    sent-messages-do-not-expire
+    wills-follow-the-rules
+    invalid-packets-of-clients

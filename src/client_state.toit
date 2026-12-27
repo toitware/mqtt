@@ -171,20 +171,23 @@ monitor ClientState_:
   /**
   Returns the next event for the owner: an $Operation_ or a $PacketEvent_.
 
-  If $packets-only is true, then the owner already has an operation that it can't send yet.
+  If $operations is false, then only returns packets.
+  If $publishes is false, then the broker doesn't accept any message with QoS 1 or 2 now. All
+    other operations can overtake them, but messages stay in order.
 
   Returns null at the $deadline, and when the client is stopping.
   A message is in the inbox when this method returns.
   */
-  next --deadline/int?=null --packets-only/bool=false -> any:
+  next --deadline/int?=null --operations/bool=true --publishes/bool=true -> any:
     if deadline == null:
-      await: stopping or has-event_ packets-only
+      await: stopping or has-event_ operations publishes
     else:
-      try-await --deadline=deadline: stopping or has-event_ packets-only
-    if stopping or not has-event_ packets-only: return null
-    if not packets-only and not operations_.is-empty and (prefer-operation_ or packets_.is-empty):
+      try-await --deadline=deadline: stopping or has-event_ operations publishes
+    if stopping or not has-event_ operations publishes: return null
+    ready := operations ? (ready-operation_ publishes) : null
+    if ready and (prefer-operation_ or packets_.is-empty):
       prefer-operation_ = false
-      return operations_.remove-first
+      return operations_.remove --at=ready
     prefer-operation_ = true
     event/PacketEvent_ := packets_.remove-first
     if event.is-message: deliver_ event
@@ -216,8 +219,19 @@ monitor ClientState_:
   forget-unreleased -> none:
     unreleased_.clear
 
-  has-event_ packets-only/bool -> bool:
-    return not packets_.is-empty or (not packets-only and not operations_.is-empty)
+  has-event_ operations/bool publishes/bool -> bool:
+    return not packets_.is-empty or (operations and (ready-operation_ publishes) != null)
+
+  /** The index of the first operation that can be sent, or null. See $next. */
+  ready-operation_ publishes/bool -> int?:
+    if publishes: return operations_.is-empty ? null : 0
+    is-first := true
+    operations_.size.repeat: | index/int |
+      packet := (operations_[index] as Operation_).packet
+      if packet is not PublishPacket: return index
+      if is-first and (packet as PublishPacket).qos == 0: return index
+      is-first = false
+    return null
 
   complete operation/Operation_ --value=null --failure=null:
     if not operation.internal and active_.contains operation:

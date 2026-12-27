@@ -33,7 +33,8 @@ Each named function describes a behavior. Files group behaviors by boundary:
 
 Pure keepalive tests advance timestamps. One client test exercises the real ping
 deadline through the scheduler; it waits for packets/results and does not sleep. The
-backpressure tests need slow consumers, and sleep for that.
+backpressure tests need slow consumers, and sleep for that. `broker-v5-test` waits for
+expiry times, which are at least a second.
 Protocol scenarios use bounded outer deadlines as deadlock guards. No test depends
 on counting arbitrary scheduler yields to infer that a broker is idle.
 

@@ -15,12 +15,13 @@ validate-topic topic/string -> none:
 /** Validates a subscription filter. */
 validate-filter filter/string -> none:
   validate-string filter
-  levels := filter.split "/"
-  levels.do: | level/string |
-    if level.contains "+" and level != "+": throw "INVALID_ARGUMENT"
-    if level.contains "#" and level != "#": throw "INVALID_ARGUMENT"
-  levels.size.repeat: | index |
-    if levels[index] == "#" and index != levels.size - 1: throw "INVALID_ARGUMENT"
+  // Filters come from the network. Splitting one with many levels would need a lot of memory.
+  filter.size.repeat: | i/int |
+    char := filter.at --raw i
+    if char != '+' and char != '#': continue.repeat
+    // A wildcard stands for a whole level, and '#' must be the last one.
+    if i > 0 and (filter.at --raw i - 1) != '/': throw "INVALID_ARGUMENT"
+    if i + 1 < filter.size and (char == '#' or (filter.at --raw i + 1) != '/'): throw "INVALID_ARGUMENT"
 
 /** Matches a validated filter against a validated topic. */
 matches filter/string topic/string -> bool:

@@ -43,13 +43,19 @@ class KeepAlive_:
     last-write_ = now
     last-read_ = now
 
+  /**
+  The time of the next ping.
+
+  If the broker hasn't answered the last ping yet, then there is no need for another one because
+    nothing was read. But it still needs to know that we are here.
+  */
   next-ping_ -> int:
-    return (min last-write_ last-read_) + interval_
+    return (ping-deadline_ ? last-write_ : (min last-write_ last-read_)) + interval_
 
   /** The next time to check this object. If $paused, then including $is-stalled. */
   next-deadline --paused/bool=false -> int?:
     if interval_ == 0: return null
-    result := ping-deadline_ or next-ping_
+    result := ping-deadline_ ? (min ping-deadline_ next-ping_) : next-ping_
     return paused ? (min result (last-read_ + interval_)) : result
 
   /** Whether nothing was read for the whole interval. */
@@ -60,11 +66,11 @@ class KeepAlive_:
     return ping-deadline_ != null and now >= ping-deadline_
 
   ping-due now/int -> bool:
-    return interval_ != 0 and not ping-deadline_ and now >= next-ping_
+    return interval_ != 0 and now >= next-ping_
 
   wrote now/int --ping/bool=false:
     last-write_ = now
-    if ping: ping-deadline_ = now + interval_
+    if ping and not ping-deadline_: ping-deadline_ = now + interval_
 
   /**
   Notes that a packet was read at the given time.
