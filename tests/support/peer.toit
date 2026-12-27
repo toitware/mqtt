@@ -5,6 +5,7 @@
 import io
 import mqtt.link show *
 import mqtt.packets show *
+import mqtt.properties show Properties
 import mqtt.wire show *
 
 /** A scripted byte stream. Tests explicitly choose every broker response. */
@@ -47,8 +48,9 @@ class Peer:
   client-link/MemoryLink
   link/MemoryLink
   reader_/io.Reader
-  wire_/Wire := Wire
-  constructor --fragmented/bool=false:
+  wire_/Wire
+  constructor --fragmented/bool=false --wire/Wire=Wire:
+    wire_ = wire
     to-client := Pipe
     to-peer := Pipe
     client-link = MemoryLink to-client to-peer --chunk-size=(fragmented ? 1 : 65_536)
@@ -59,10 +61,11 @@ class Peer:
     link.write (wire_.encode packet)
   send-bytes bytes/ByteArray:
     link.write bytes
-  accept --session-present/bool=false:
+  accept --session-present/bool=false --properties/Properties?=null -> ConnectPacket:
     request := receive
     if request is not ConnectPacket: throw "EXPECTED_CONNECT"
-    send (ConnAckPacket --session-present=session-present)
+    send (ConnAckPacket --session-present=session-present --properties=properties)
+    return request as ConnectPacket
   close:
     link.close
 

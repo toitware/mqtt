@@ -9,6 +9,7 @@ a publish and acknowledges QoS 1 only after admission succeeds.
 `BrokerLimits` bounds active connections, persistent sessions, filters and filter
 bytes per session, deliveries per session, total deliveries, retained topics,
 stored payload bytes, encoded packet bytes, topic bytes, and client ID bytes.
+The properties of MQTT 5 messages are stored in front of the payload, and count as part of it.
 Zero-length payloads still consume delivery/retained/session slots. There is no
 unbounded offline queue. At capacity, subscriptions receive a failed SUBACK, new
 sessions are refused, or a publisher is disconnected without PUBACK. Wills that
