@@ -186,8 +186,10 @@ class Client:
     too many operations are pending. Wait in a different task, or keep the receipt and check
     it later.
   Similarly, a broker may send the retained messages of a new subscription before it
-    acknowledges the subscription. If they might not fit into the inbox, then receive them
-    while another task waits for the receipt.
+    acknowledges the subscription. The same is true for the messages that it stored for a
+    session that is resumed ($SessionOptions.clean-session is false), even if the
+    subscription isn't new. If they might not fit into the inbox, then receive them while
+    another task waits for the receipt.
 
   If the application doesn't take any message from a full inbox for a whole keep-alive
     interval, then the client closes the connection, reports CONSUMER_STALLED as
