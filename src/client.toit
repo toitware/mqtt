@@ -101,14 +101,19 @@ class Client:
   Normal shutdown sends DISCONNECT if online, within the I/O timeout. Force
     aborts the attempt immediately. Accepted but unacknowledged operations fail
     with CLIENT_CLOSED; already completed receipts remain unchanged.
+
+  Can be called from a canceled task, for example in a finally clause.
   */
   close --force/bool=false -> none:
-    state_.request-close
-    if not started_:
-      started_ = true
-      state_.finish
-    else if owner_ and (force or not connected-since_):
-      owner_.cancel
+    // Monitor calls throw in a canceled task. Without the critical section, the
+    // owner task would keep running, and reconnecting, forever.
+    critical-do --no-respect-deadline:
+      state_.request-close
+      if not started_:
+        started_ = true
+        state_.finish
+      else if owner_ and (force or not connected-since_):
+        owner_.cancel
 
   /**
   Accepts a publish, blocking only for bounded admission capacity.
