@@ -15,6 +15,11 @@ class ProtocolError extends MqttError:
   constructor cause:
     super "PROTOCOL_ERROR" --cause=cause
 
+/** The first packet of a client asks for a version that the broker doesn't support. */
+class UnsupportedVersionError extends ProtocolError:
+  constructor level/int:
+    super "unsupported protocol level $level"
+
 /** A failure of one connection attempt. */
 class ConnectionError extends MqttError:
   constructor origin/string cause:

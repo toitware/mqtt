@@ -8,12 +8,11 @@ import mqtt.broker as server
 
 main:
   network := net.open
+  defer: network.close
   broker := server.Broker (mqtt.TcpListener (network.tcp-listen 1883))
       --limits=(server.BrokerLimits --connections=4 --payload-bytes=32_768)
-  try:
-    broker.start
-    broker.wait-closed
-  finally:
+  broker.start
+  defer:
     broker.close
     broker.wait-closed
-    network.close
+  broker.wait-closed

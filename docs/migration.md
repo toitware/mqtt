@@ -1,7 +1,7 @@
 # Migrating to the owned client
 
 The three old clients are replaced by `mqtt.Client`. The minimum SDK is now
-v2.0.0-alpha.198, the version used for the local validation.
+v2.0.1-pre.123, the first version with `defer`.
 
 | Previous API | New API |
 | --- | --- |
@@ -41,4 +41,4 @@ A packet can have at most 8 KB by default. Use `--max-packet-size` for larger on
 A terminal error is persistent. Multiple callers can observe the same error object;
 no caller consumes it. Cleanup and waiter completion never depend on a user error
 callback. A callback you invoke while consuming `receive` is your task's exception;
-use `try/finally` to close the client when that task ends.
+use `defer` to close the client when that task ends.

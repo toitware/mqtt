@@ -1,7 +1,7 @@
 # mqtt
 
 An MQTT 3.1.1 client and bounded embedded broker for Toit, supporting QoS 0 and 1.
-Requires Toit v2.0.0-alpha.198 or newer. This is a breaking API redesign;
+Requires Toit v2.0.1-pre.123 or newer, for `defer`. This is a breaking API redesign;
 see [migration](docs/migration.md).
 
 ## Client
@@ -13,14 +13,13 @@ main:
   client := mqtt.Client --connector=(mqtt.TcpConnector --host="localhost")
       --options=(mqtt.SessionOptions --client-id="sensor" --clean-session)
   client.start
-  try:
-    with-timeout --ms=30_000:
-      client.wait-connected
-      delivery := client.publish "sensor/temperature" "21.5"
-      delivery.wait
-  finally:
+  defer:
     client.close --force
     client.wait-closed
+  with-timeout --ms=30_000:
+    client.wait-connected
+    delivery := client.publish "sensor/temperature" "21.5"
+    delivery.wait
 ```
 
 `publish`, `subscribe`, and `unsubscribe` return receipts. Admission is bounded by
@@ -81,15 +80,14 @@ import mqtt.broker as server
 
 main:
   network := net.open
+  defer: network.close
   broker := server.Broker (mqtt.TcpListener (network.tcp-listen 1883))
       --limits=(server.BrokerLimits --connections=4 --payload-bytes=32_768)
-  try:
-    broker.start
-    broker.wait-closed
-  finally:
+  broker.start
+  defer:
     broker.close
     broker.wait-closed
-    network.close
+  broker.wait-closed
 ```
 
 The broker bounds connections, persistent sessions, subscriptions, queues, retained

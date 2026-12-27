@@ -24,14 +24,14 @@ main:
   wire := Wire
   packet := PublishPacket "room/temp" #[1, 2, 3] --qos=1 --retain=false --packet-id=42
   encoded := wire.encode packet
-  received := wire.read (Fragments encoded)
+  received := (wire.read (Fragments encoded)) as PublishPacket
   expect-equals #[1, 2, 3] received.payload
   expect-null (wire.read (io.Reader #[]))
 
   // The payload has its own memory. A view on the data of the reader would keep the whole
   // network packet alive.
   chunk := encoded + encoded
-  received = wire.read (io.Reader chunk)
+  received = (wire.read (io.Reader chunk)) as PublishPacket
   chunk.fill 0
   expect-equals #[1, 2, 3] received.payload
 

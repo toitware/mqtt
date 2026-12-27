@@ -21,7 +21,9 @@ class Message:
     duplicate = packet.duplicate
 
 class Operation_:
-  packet/Packet := ?
+  packet/Packet
+  /** Whether the packet was given an identifier, and might have been written. */
+  registered/bool := false
   receipt/Completion_ := Completion_
   bytes/int
   internal/bool
@@ -37,8 +39,7 @@ class PacketEvent_:
 
   /** The number of bytes that are charged to the inbox. */
   bytes -> int:
-    if not is-message: return 0
-    return (packet as PublishPacket).topic.size + packet.payload.size
+    return is-message ? (packet as PublishPacket).content-size : 0
 
 /**
 The admission and notification boundary. No network or user callback runs here.
@@ -59,14 +60,20 @@ monitor ClientState_:
   max-bytes_/int
   max-incoming_/int
   max-incoming-bytes_/int
-  events_/Deque := Deque
+  /** Accepted operations that the owner hasn't taken yet. */
+  operations_/Deque := Deque
+  /** The $PacketEvent_ objects that the owner hasn't taken yet. */
+  packets_/Deque := Deque
+  /** Whether it's the turn of $operations_. Neither kind of event can starve the other. */
+  prefer-operation_/bool := false
   control-events_/int := 0
   active_/List := []
   bytes_/int := 0
+  /** The inbox: a $PublishPacket for each complete message. */
   incoming_/Deque := Deque
-  /** The number of messages in $incoming_ and in $events_. */
+  /** The number of messages in $incoming_ and in $packets_. */
   incoming-count_/int := 0
-  /** The size of the messages in $incoming_ and in $events_. */
+  /** The size of the messages in $incoming_ and in $packets_. */
   incoming-bytes_/int := 0
   generation_/int := 0
   /** Whether the reader waits for the application. */
@@ -93,7 +100,7 @@ monitor ClientState_:
     operation/Operation_ := create.call
     active_.add operation
     bytes_ += bytes
-    events_.add operation
+    operations_.add operation
     return operation.receipt
 
   /** Accepts the packets of a new connection. Returns its generation. */
@@ -112,10 +119,7 @@ monitor ClientState_:
     online_ = false
     paused = false
     control-events_ = 0
-    events_.size.repeat:
-      event := events_.remove-first
-      if event is Operation_: events_.add event
-      else: release_ event
+    while not packets_.is-empty: release_ packets_.remove-first
 
   /**
   Hands a packet of the reader to the owner.
@@ -132,7 +136,7 @@ monitor ClientState_:
     await: stopping or event.generation != generation_ or has-room_ event
     if stopping or event.generation != generation_: return
     paused = false
-    events_.add event
+    packets_.add event
     if event.is-message:
       incoming-count_++
       incoming-bytes_ += event.bytes
@@ -148,19 +152,31 @@ monitor ClientState_:
       incoming-count_--
       incoming-bytes_ -= event.bytes
 
-  /** Returns the next event for the owner. A message is in the inbox when this method returns. */
-  next --deadline/int?=null -> any:
+  /**
+  Returns the next event for the owner: an $Operation_ or a $PacketEvent_.
+
+  If $packets-only is true, then the owner already has an operation that it can't send yet.
+
+  Returns null at the $deadline, and when the client is stopping.
+  A message is in the inbox when this method returns.
+  */
+  next --deadline/int?=null --packets-only/bool=false -> any:
     if deadline == null:
-      await: stopping or not events_.is-empty
+      await: stopping or has-event_ packets-only
     else:
-      try-await --deadline=deadline: stopping or not events_.is-empty
-    if stopping or events_.is-empty: return null
-    event := events_.remove-first
-    if event is PacketEvent_:
-      received := event as PacketEvent_
-      if received.is-message: incoming_.add (Message (received.packet as PublishPacket))
-      else: control-events_--
+      try-await --deadline=deadline: stopping or has-event_ packets-only
+    if stopping or not has-event_ packets-only: return null
+    if not packets-only and not operations_.is-empty and (prefer-operation_ or packets_.is-empty):
+      prefer-operation_ = false
+      return operations_.remove-first
+    prefer-operation_ = true
+    event/PacketEvent_ := packets_.remove-first
+    if event.is-message: incoming_.add event.packet
+    else: control-events_--
     return event
+
+  has-event_ packets-only/bool -> bool:
+    return not packets_.is-empty or (not packets-only and not operations_.is-empty)
 
   complete operation/Operation_ --value=null --failure=null:
     if not operation.internal and active_.contains operation:
@@ -168,12 +184,12 @@ monitor ClientState_:
       bytes_ -= operation.bytes
     operation.receipt.complete value --failure=failure
 
-  receive -> Message?:
+  receive -> PublishPacket?:
     await: terminal_ or not incoming_.is-empty
     if not incoming_.is-empty:
-      message/Message := incoming_.remove-first
+      message/PublishPacket := incoming_.remove-first
       incoming-count_--
-      incoming-bytes_ -= message.topic.size + message.payload.size
+      incoming-bytes_ -= message.content-size
       stalled_ = false
       if paused: last-progress = Time.monotonic-us
       return message
@@ -219,7 +235,8 @@ monitor ClientState_:
     operation-failure := failure or MqttError "CLIENT_CLOSED"
     active_.do: it.receipt.complete --failure=operation-failure
     active_.clear
-    events_.clear
+    operations_.clear
+    packets_.clear
     bytes_ = 0
     lifetime.complete --failure=failure
     // Last, so that this can be called again if there isn't enough memory.

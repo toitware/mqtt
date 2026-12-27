@@ -139,7 +139,7 @@ rejected-reconnect-keeps-session:
   state.expire 109 * second
   expect-equals 1 state.stats["sessions"]
   attached := state.attach (request.call null) connection 109 * second
-  expect attached[2]  // The session is present.
+  expect attached.resumed
   // An unused session still expires.
   catch: state.attach (request.call too-big) connection 200 * second
   state.expire 210 * second
