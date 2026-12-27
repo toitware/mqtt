@@ -3,13 +3,12 @@
 // found in the LICENSE file.
 
 import net
-import mqtt
 import mqtt.broker as server
 
 main:
   network := net.open
   defer: network.close
-  broker := server.Broker (mqtt.TcpListener (network.tcp-listen 1883))
+  broker := server.Broker (server.TcpListener (network.tcp-listen 1883))
       --limits=(server.BrokerLimits --connections=4 --payload-bytes=32_768)
   broker.start
   defer:

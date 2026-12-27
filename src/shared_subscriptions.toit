@@ -91,7 +91,8 @@ class SharedSubscriptions:
       qos := min message.qos subscription.qos
       if qos == 0 and not session.connection: continue.do
       if not has-room.call session:
-        is-full = true
+        // Like for other subscriptions, a message with QoS 0 can be dropped.
+        if qos > 0: is-full = true
         continue.do
       recipient := [
         session,

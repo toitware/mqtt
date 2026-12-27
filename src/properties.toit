@@ -109,6 +109,14 @@ class Properties:
 
   static MAX-UINT32 ::= 0xffff_ffff
 
+  /**
+  The largest number of user properties of a packet.
+
+  They need much more memory than their encoding. Without this limit, a small packet could use
+    all the memory of an ESP32.
+  */
+  static MAX-USER-PROPERTIES ::= 64
+
   /** Values by identifier. The user properties and subscription identifiers are lists. */
   values_/Map ::= {:}
   byte-size_/int? := null
@@ -122,7 +130,7 @@ class Properties:
   The $content-type describes the payload, usually with a MIME type.
   The receiver of a request should send the answer to the $response-topic, together with the
     $correlation-data of the request.
-  The $user-properties are a list of $UserProperty objects.
+  The $user-properties are a list of at most $MAX-USER-PROPERTIES $UserProperty objects.
   */
   constructor
       --is-text/bool=false
@@ -142,7 +150,12 @@ class Properties:
   constructor.from-map values/Map:
     values.do: | id/int value | if value != null: values_[id] = value
 
-  /** Decodes and validates the properties of a packet of the given $kind, or of the $WILL. */
+  /**
+  Decodes and validates the properties of a packet of the given $kind, or of the $WILL.
+
+  Ignores user properties after the first $MAX-USER-PROPERTIES. An error would allow any
+    publisher to disconnect the receivers of its message.
+  */
   constructor.decode body/Bytes --kind/int:
     fields := Bytes (body.read body.varint)
     while not fields.is-empty:
@@ -152,6 +165,7 @@ class Properties:
       if specification[1] and not specification[1].contains kind: throw "misplaced property $id"
       value := decode-value_ specification[0] fields
       check-value_ id value
+      if id == USER-PROPERTY and user-properties.size >= MAX-USER-PROPERTIES: continue
       if id == USER-PROPERTY or (id == SUBSCRIPTION-ID and kind == PublishPacket.TYPE):
         (values_.get id --init=: []).add value
       else:
@@ -199,6 +213,7 @@ class Properties:
     values_.do: | id/int value |
       packets := SPECIFICATION_[id][1]
       if packets and not packets.contains kind: throw "misplaced property $id"
+      if id == USER-PROPERTY and value.size > MAX-USER-PROPERTIES: throw "too many user properties"
       if value is List: value.do: check-value_ id it
       else: check-value_ id value
 
@@ -272,4 +287,7 @@ class Properties:
     if id == RECEIVE-MAXIMUM or id == MAXIMUM-PACKET-SIZE or id == SUBSCRIPTION-ID:
       if value == 0: throw "property $id is zero"
 
-  stringify -> string: return "$values_"
+  stringify -> string:
+    // Logs should not contain any secrets.
+    if values_.contains AUTHENTICATION-DATA: return "$(with {AUTHENTICATION-DATA: null})"
+    return "$values_"

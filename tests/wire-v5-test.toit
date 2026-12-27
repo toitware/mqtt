@@ -150,6 +150,23 @@ test-properties:
   expect-equals [] empty.user-properties
   expect-equals 1 empty.byte-size
 
+  // A small packet must not need a lot of memory.
+  many := List 100: UserProperty "$it" ""
+  expect (catch: wire.encode
+      PublishPacket "t" #[] --qos=0 --retain=false --packet-id=null
+          --properties=(Properties --user-properties=many)) is ProtocolError
+  fields := #[]
+  70.repeat: fields += #[0x26, 0, 0, 0, 0]
+  received = (decode #[0x30, 0xe3, 2, 0, 1, 't', 0xde, 2] + fields).properties
+  expect-equals 64 received.user-properties.size
+  filters := #[]
+  65.repeat: filters += #[0, 1, 'f', 0]
+  expect (catch: decode #[0x82, 0x87, 2, 0, 1, 0] + filters) is ProtocolError
+  expect-equals 64 ((decode #[0x82, 0x83, 2, 0, 1, 0] + filters[4..]) as SubscribePacket).topics.size
+
+  secret := Properties.from-map {Properties.AUTHENTICATION-DATA: #[0xaa], Properties.AUTHENTICATION-METHOD: "x"}
+  expect-equals "{$Properties.AUTHENTICATION-METHOD: x}" secret.stringify
+
   expect-not-null (catch: Properties --expiry=(Duration --ms=1_500))
   expect-not-null (catch: Properties --expiry=(Duration --s=-1))
 

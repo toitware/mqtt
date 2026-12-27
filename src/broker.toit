@@ -2,6 +2,7 @@
 // Use of this source code is governed by an MIT-style license that can be
 // found in the LICENSE file.
 
+import io
 import .broker-state
 import .completion
 import .errors
@@ -13,7 +14,8 @@ import .shared-subscriptions
 import .topics
 import .wire
 
-export BrokerLimits PayloadStore MemoryPayloadStore
+export BrokerLimits PayloadStore MemoryPayloadStore StorageError
+export Listener Link TcpListener MqttError ConnectionError ProtocolError CapacityError
 
 monitor BrokerTasks_:
   limit_/int
@@ -39,6 +41,9 @@ monitor BrokerTasks_:
     return links_.copy
   wait:
     await: links_.is-empty
+  /** Waits for the $duration, but not longer than until the broker stops. */
+  pause duration/Duration:
+    try-await --deadline=(Time.monotonic-us + duration.in-us): stopping
 
 /**
 An embedded MQTT 3.1.1 broker with explicit resource budgets.
@@ -50,10 +55,14 @@ One state monitor owns sessions and payload references. Each accepted connection
 Persistent sessions survive network reconnection, but not broker restart. Expiry
   is applied on admission or explicitly with expire-sessions. All payloads are
   bounded, including retained messages and wills. Capacity exhaustion closes an
-  incoming publisher without acknowledging its message. Unpublishable wills
-  increment the dropped-wills statistic.
+  incoming publisher without acknowledging its message. A message with QoS 0 is just
+  not delivered to a subscriber without capacity, and increments the dropped-messages
+  statistic. Unpublishable wills increment the dropped-wills statistic.
 */
 class Broker:
+  static ACCEPT-RETRY-DELAY_ ::= Duration --ms=100
+  static MAX-ACCEPT-FAILURES_ ::= 100
+
   listener_/Listener
   limits_/BrokerLimits
   state_/BrokerState_
@@ -68,6 +77,9 @@ class Broker:
 
   If the $authenticate lambda is given, then it is called with the $ConnectPacket of each
     client, and returns whether the client is allowed to connect.
+  A client gets the session, and thus the messages, of its $ConnectPacket.client-id. If the
+    clients don't trust each other, then the lambda must also check that the username is allowed
+    to use this identifier. All clients can publish and subscribe to all topics.
   The $wire and the $shared subscriptions are for brokers of other protocol versions.
   */
   constructor listener/Listener --limits/BrokerLimits=BrokerLimits
@@ -108,20 +120,17 @@ class Broker:
     lifetime_.wait
 
   /** Publishes locally, with the same admission rules as a network publisher. */
-  publish topic/string payload/ByteArray --qos/int=1 --retain/bool=false -> none:
+  publish topic/string payload/io.Data --qos/int=1 --retain/bool=false -> none:
     publish_ topic payload --qos=qos --retain=retain --properties=null
 
-  publish_ topic/string payload/ByteArray --qos/int --retain/bool --properties/Properties? -> none:
+  publish_ topic/string payload/io.Data --qos/int --retain/bool --properties/Properties? -> none:
     validate-topic topic
     if not 0 <= qos <= 2: throw "INVALID_ARGUMENT"
     if tasks_.stopping: throw (MqttError "BROKER_CLOSED")
-    packet := PublishPacket topic payload --qos=qos --retain=retain --packet-id=(qos > 0 ? 1 : null)
+    packet := PublishPacket topic (ByteArray.from payload) --qos=qos --retain=retain --packet-id=(qos > 0 ? 1 : null)
         --properties=properties
     wire_.encode packet
-    failure := catch: state_.publish packet Time.monotonic-us
-    if failure:
-      if failure is StorageError: stop_ --reason=failure
-      throw failure
+    guard-storage_: state_.publish packet Time.monotonic-us
 
   /** Returns bounded-state counts and client failure diagnostics. */
   stats -> Map:
@@ -133,10 +142,13 @@ class Broker:
 
   /** Expires disconnected sessions using a monotonic timestamp. */
   expire-sessions --now/int=Time.monotonic-us:
-    failure := catch: state_.expire now
-    if failure:
-      if failure is StorageError: stop_ --reason=failure
-      throw failure
+    guard-storage_: state_.expire now
+
+  /** Stops the broker if the $block fails because of the storage. */
+  guard-storage_ [block] -> none:
+    defer: | is-exception exception |
+      if is-exception and exception.value is StorageError: stop_ --reason=exception.value
+    block.call
 
   stop_ --reason=null:
     links := tasks_.stop --reason=reason
@@ -144,30 +156,52 @@ class Broker:
     links.do: it.close
 
   run_:
-    failure := catch:
-      while not tasks_.stopping:
-        link := listener_.accept
-        if not link: break
-        if not tasks_.add link:
-          link.close
-          continue
-        serve-background_ link
-    if failure and not tasks_.stopping: stop_ --reason=failure
+    failure := catch: accept-clients_
+    // Nobody catches an exception of this task. It would end the program.
     critical-do:
-      stop_
-      tasks_.wait
-      cleanup-failure := catch: state_.close
-      lifetime_.complete --failure=(tasks_.failure or cleanup-failure)
+      retry-out-of-memory_: stop_ --reason=(tasks_.stopping ? null : failure)
+      retry-out-of-memory_: tasks_.wait
+      cleanup-failure := retry-out-of-memory_: state_.close
+      retry-out-of-memory_: lifetime_.complete --failure=(tasks_.failure or cleanup-failure)
+
+  /**
+  Accepts clients until the broker or the listener is closed.
+
+  A failure can be temporary, for example if there are too many open files. Only gives up if
+    the listener doesn't recover.
+  */
+  accept-clients_ -> none:
+    failures := 0
+    while not tasks_.stopping:
+      failure := catch:
+        link := listener_.accept
+        if not link: return
+        serve-background_ link
+        failures = 0
+      if not failure: continue
+      if tasks_.stopping: return
+      if not is-memory-error_ failure and failures >= MAX-ACCEPT-FAILURES_: throw failure
+      if failures++ == 0: retry-out-of-memory_: tasks_.report failure
+      retry-out-of-memory_: tasks_.pause ACCEPT-RETRY-DELAY_
 
   serve-background_ link/Link:
+    is-added := false
+    defer: | is-exception _ |
+      if is-exception:
+        retry-out-of-memory_: link.close
+        if is-added: retry-out-of-memory_: tasks_.remove link
+    is-added = tasks_.add link
+    if not is-added:
+      link.close
+      return
     task --background::
       failure := catch: serve_ link
       critical-do:
-        link.close
+        retry-out-of-memory_: link.close
         if failure and not tasks_.stopping:
-          tasks_.report failure
-          if failure is StorageError: stop_ --reason=failure
-        tasks_.remove link
+          retry-out-of-memory_: tasks_.report failure
+          if failure is StorageError: retry-out-of-memory_: stop_ --reason=failure
+        retry-out-of-memory_: tasks_.remove link
 
   // The following methods are the differences between the versions of the protocol. The
   // broker in 'v5-broker.toit' overrides them.
@@ -211,8 +245,8 @@ class Broker:
     attachment/Attachment_? := null
     failure := catch:
       with-timeout limits_.handshake-timeout:
-        packet := connection.read
-        if packet is not ConnectPacket: throw (ProtocolError "expected CONNECT")
+        packet := connection.read --expected-kind=ConnectPacket.TYPE
+        if not packet: throw (ConnectionError "CONNECTION_CLOSED" null)
         request = packet as ConnectPacket
         connection.wire = wire-for_ request
         authorize_ request connection
@@ -223,6 +257,8 @@ class Broker:
       if failure is NotAuthorizedError_: return
       throw failure
 
+    // The session has a copy.
+    request.last-will = null
     session := attachment.session
     generation := attachment.generation
     graceful := false
@@ -230,9 +266,11 @@ class Broker:
     writer-failure/any := null
     defer: critical-do:
       if writer: writer.cancel
-      connection.close
-      state_.detach session generation Time.monotonic-us --graceful=(graceful or tasks_.stopping)
-      if writer-failure is StorageError: stop_ --reason=writer-failure
+      retry-out-of-memory_: connection.close
+      failure = retry-out-of-memory_:
+        state_.detach session generation Time.monotonic-us --graceful=(graceful or tasks_.stopping)
+      if writer-failure is StorageError: failure = writer-failure
+      if failure is StorageError: retry-out-of-memory_: stop_ --reason=failure
     defer: | is-exception exception |
       if is-exception: farewell_ request connection exception.value
 
@@ -241,7 +279,7 @@ class Broker:
       writer-failure = catch:
         write-deliveries_ session generation connection
         farewell_ request connection (ConnectionError "REPLACED_CONNECTION" null)
-      connection.close
+      retry-out-of-memory_: connection.close
     timeout := request.keep-alive.is-zero ? limits_.idle-timeout : request.keep-alive * 1.5
     while true:
       packet/Packet? := null

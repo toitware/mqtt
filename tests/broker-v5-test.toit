@@ -4,7 +4,6 @@
 
 import expect show *
 import mqtt.broker as v3
-import mqtt.errors show CapacityError
 import mqtt.last-will show LastWill
 import mqtt.packets show *
 import mqtt.properties show *
@@ -479,6 +478,108 @@ old-broker-refuses-mqtt-5:
   broker.close
   broker.wait-closed
 
+// Only the subscriber without room misses the message.
+full-queues-drop-messages-with-qos-0:
+  with-broker --limits=(BrokerLimits --queued-per-session=2): | listener broker/Broker |
+    slow := connect listener "slow" --properties={Properties.RECEIVE-MAXIMUM: 1}
+    slow.send
+        SubscribePacket [TopicQos "a", TopicQos "b" --max-qos=0] --packet-id=1
+    slow.receive
+    2.repeat: broker.publish "a" #[it]
+    receive-publish slow --no-acknowledge
+    other := connect listener "other"
+    subscribe other (TopicQos "b")
+    broker.publish "b" #[1]
+    expect-equals #[1] (receive-publish other).payload
+    expect-equals 1 broker.stats["dropped-messages"]
+    // This one must not be lost silently.
+    expect (catch: broker.publish "a" #[2]) is CapacityError
+
+expired-messages-free-their-memory:
+  with-broker: | listener broker/Broker |
+    peer := connect listener "x" --properties={Properties.SESSION-EXPIRY: 100}
+    subscribe peer (TopicQos "a")
+    peer.send DisconnectPacket
+    expect-null peer.receive
+    broker.publish "a" #[1, 2] --properties=(Properties --expiry=(Duration --s=1))
+    broker.publish "a" #[3]
+    expect-equals 2 broker.stats["deliveries"]
+    sleep --ms=1_100
+    expect-equals 1 broker.stats["deliveries"]
+    expect-equals 1 broker.stats["payload-bytes"]
+
+// A user of the broker might be able to guess a counter.
+assigned-identifiers-are-random:
+  with-broker: | listener _ |
+    ids := List 2:
+      peer := request listener ""
+      (peer.receive as ConnAckPacket).properties[Properties.ASSIGNED-CLIENT-ID]
+    expect ids[0].size > 30
+    expect-not-equals ids[0][..30] ids[1][..30]
+
+/** A store that sometimes doesn't have enough memory. */
+class LowMemoryStore extends MemoryPayloadStore:
+  fail-put := false
+  fail-get := false
+  put key/int bytes/ByteArray -> none:
+    if fail-put: throw "ALLOCATION_FAILED"
+    super key bytes
+  get key/int -> ByteArray:
+    if fail-get:
+      fail-get = false
+      throw "ALLOCATION_FAILED"
+    return super key
+
+low-memory-does-not-stop-the-broker:
+  listener := MemoryListener
+  store := LowMemoryStore
+  broker := Broker listener --store=store
+  broker.start
+  defer:
+    broker.close
+    broker.wait-closed
+  expiry := {Properties.SESSION-EXPIRY: 100}
+  peer := connect listener "x" --properties=expiry
+  subscribe peer (TopicQos "a")
+  store.fail-put = true
+  expect-equals "ALLOCATION_FAILED" (catch: broker.publish "a" #[1])
+  store.fail-put = false
+  expect-equals 0 broker.stats["payload-bytes"]
+  store.fail-get = true
+  broker.publish "a" #[2]
+  // The message is still there for the next connection.
+  while peer.receive: null
+  peer = connect listener "x" --properties=expiry
+  expect-equals #[2] (receive-publish peer).payload
+  barrier peer
+  expect-equals 0 broker.stats["payload-bytes"]
+
+class FailingListener extends MemoryListener:
+  failures := 3
+  accept -> Link?:
+    if failures > 0:
+      failures--
+      throw "Too many open files"
+    return super
+
+listener-can-recover:
+  listener := FailingListener
+  broker := Broker listener
+  broker.start
+  connect listener "x"
+  expect-equals "Too many open files" broker.stats["last-client-error"]
+  broker.close
+  broker.wait-closed
+
+first-packet-must-be-connect:
+  with-broker: | listener broker/Broker |
+    peer := Peer
+    listener.add peer.client-link
+    // The broker must not wait for the rest of the packet.
+    peer.send-bytes #[0x82, 0x7f]
+    expect-null peer.receive
+    expect (broker.stats["last-client-error"]) is ProtocolError
+
 main:
   with-timeout --ms=20_000:
     connack-has-the-limits
@@ -498,3 +599,9 @@ main:
     topic-aliases
     authentication-exchange
     old-broker-refuses-mqtt-5
+    full-queues-drop-messages-with-qos-0
+    expired-messages-free-their-memory
+    assigned-identifiers-are-random
+    low-memory-does-not-stop-the-broker
+    listener-can-recover
+    first-packet-must-be-connect

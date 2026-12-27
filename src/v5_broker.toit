@@ -8,6 +8,7 @@ A broker for clients that use MQTT 5 or MQTT 3.1.1.
 Programs that only import the `mqtt.broker` library don't contain any code for MQTT 5.
 */
 
+import io
 import .authentication
 import .broker as v3
 import .broker-state
@@ -24,7 +25,9 @@ import .topic-qos
 import .wire
 import .wire-v5
 
-export Authentication BrokerLimits PayloadStore MemoryPayloadStore
+export Authentication BrokerLimits PayloadStore MemoryPayloadStore StorageError
+export Listener Link TcpListener MqttError ConnectionError ProtocolError CapacityError
+export Properties UserProperty ReasonCode
 
 /**
 An embedded broker for MQTT 5 and MQTT 3.1.1, with explicit resource budgets.
@@ -51,7 +54,9 @@ class Broker extends v3.Broker:
   The $authentication map contains a lambda for each supported method of the authentication
     packets of MQTT 5. It is called with the $ConnectPacket for each exchange, and returns an
     $Authentication object. A client that uses one of these methods doesn't need the approval of
-    the $authenticate lambda. If the map isn't empty, but there is no $authenticate lambda, then
+    the $authenticate lambda. When a client authenticates again, then the lambda gets the same
+    $ConnectPacket. The $Authentication should then only accept the same user, since the client
+    keeps its session. If the map isn't empty, but there is no $authenticate lambda, then
     all clients have to use one of these methods.
 
   If $max-topic-aliases is greater than zero, then each client can replace that many topics
@@ -74,15 +79,16 @@ class Broker extends v3.Broker:
   start -> none:
     super
     task --background::
-      // If this fails, then the storage has failed, and the broker has stopped.
-      catch: while state_.wait-expired: expire-sessions
+      // After any other failure the storage has failed, and the broker has stopped.
+      while is-memory-error_ (catch: while state_.wait-expired: expire-sessions):
+        catch: tasks_.pause (Duration --s=1)
 
   /**
   Variant of $(super topic payload).
 
   The $properties describe the message to receivers that use MQTT 5.
   */
-  publish topic/string payload/ByteArray --qos/int=1 --retain/bool=false
+  publish topic/string payload/io.Data --qos/int=1 --retain/bool=false
       --properties/Properties?=null -> none:
     if properties: properties.validate --kind=PublishPacket.TYPE
     // Never null, so that the packet is checked with the rules of MQTT 5.

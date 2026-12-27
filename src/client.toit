@@ -358,16 +358,14 @@ class Client:
 
   handshake_ connection/PacketConnection_ request/ConnectPacket -> ConnAckPacket:
     response/Packet? := null
-    failure := catch:
+    failure := catch --unwind=(: it is MqttError):
       with-timeout timeout_:
         connection.write request
         response = connection.read
         while response and response is not ConnAckPacket:
           connection.write (answer-handshake_ response)
           response = connection.read
-    if failure:
-      if failure is MqttError: throw failure
-      throw (ConnectionError "HANDSHAKE_FAILED" failure)
+    if failure: throw (ConnectionError "HANDSHAKE_FAILED" failure)
     // The broker may close the connection without an answer, for example while it
     // restarts. That's not a protocol error, and is worth another attempt.
     if not response: throw (ConnectionError "CONNECTION_CLOSED" null)

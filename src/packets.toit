@@ -42,7 +42,8 @@ class ConnectPacket extends Packet:
   username /string?
   password /string?
   keep-alive /Duration
-  last-will /LastWill?
+  /** The broker removes the will from the packet when it is part of the session. */
+  last-will /LastWill? := ?
 
   constructor .client-id --.clean-session --.username --.password --.keep-alive --.last-will
       --properties/Properties?=null:

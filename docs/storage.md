@@ -13,7 +13,16 @@ The properties of MQTT 5 messages are stored in front of the payload, and count 
 Zero-length payloads still consume delivery/retained/session slots. There is no
 unbounded offline queue. At capacity, subscriptions receive a failed SUBACK, new
 sessions are refused, or a publisher is disconnected without PUBACK. Wills that
-cannot be routed within capacity increment `stats["dropped-wills"]`.
+cannot be routed within capacity increment `stats["dropped-wills"]`. A message that a
+full subscriber would get with QoS 0 is dropped for this subscriber, and increments
+`stats["dropped-messages"]`.
+
+So one persistent session that is full stops all publishers with QoS 1 or 2 that it is
+subscribed to. A full session table keeps new clients away until a session expires. If
+you don't trust all clients, use authentication, and a short `--session-expiry`.
+
+A packet can subscribe to at most 64 filters, and only the first 64 user properties of a
+packet are used. They need more memory than their encoding.
 
 These are logical budgets, not a claim that the process fits in exactly
 `payload-bytes`. RAM also includes bounded maps/strings, TCP/TLS buffers, one
@@ -40,7 +49,8 @@ within `ram-bytes`; evicting cache entries leaves their authoritative files inta
 With `ram-bytes=0`, payloads are loaded only when needed. The broker serializes
 storage access; adapters must not call back into MQTT.
 
-Storage failure terminates the broker lifetime and wakes its waiters, because
+If an operation of the storage fails because there isn't enough memory, then only the
+client that caused it is disconnected. Any other storage failure terminates the broker lifetime and wakes its waiters, because
 continuing with uncertain payload ownership could silently lose acknowledged data.
 The real-filesystem tests cover eviction/readback, failed rename, corruption,
 quota enforcement, and cleanup. No particular SD hardware/filesystem is required

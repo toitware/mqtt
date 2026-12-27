@@ -2,6 +2,7 @@
 // Use of this source code is governed by an MIT-style license that can be
 // found in the LICENSE file.
 
+import io
 import .client // For toitdoc.
 import .properties
 
@@ -25,5 +26,6 @@ class LastWill:
     meaning as for $Client.publish, and are used when the last-will message
     is eventually sent.
   */
-  constructor .topic .payload --.qos --.retain=false --.properties=null:
-    if not 0 <= qos <= 2: throw "INVALID_QOS"
+  constructor .topic payload/io.Data --.qos=1 --.retain=false --.properties=null:
+    if not 0 <= qos <= 2: throw "INVALID_ARGUMENT"
+    this.payload = ByteArray.from payload

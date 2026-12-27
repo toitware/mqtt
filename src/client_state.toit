@@ -114,8 +114,9 @@ monitor ClientState_:
     check-open_
     operation/Operation_ := create.call
     active_.add operation
-    bytes_ += bytes
+    defer: | is-exception _ | if is-exception: active_.remove operation
     operations_.add operation
+    bytes_ += bytes
     return operation.receipt
 
   /** Accepts the packets of a new connection. Returns its generation. */
@@ -193,21 +194,22 @@ monitor ClientState_:
   /** Adds a message to the inbox, unless it has QoS 2 and was already there. */
   deliver_ event/PacketEvent_:
     message := event.packet as PublishPacket
-    if message.qos == 2:
-      if unreleased_.contains message.packet-id:
-        release_ event
-        return
-      if unreleased_.size >= MAX-UNRELEASED: throw (CapacityError "unreleased messages")
-      unreleased_.add message.packet-id
+    if message.qos == 2 and unreleased_.contains message.packet-id:
+      release_ event
+      return
     // If there isn't enough memory, then the broker must send the message again.
     defer: | is-exception _ |
-      if is-exception and message.qos == 2: unreleased_.remove message.packet-id
+      if is-exception:
+        release_ event
+        if message.qos == 2: unreleased_.remove message.packet-id
+    if message.qos == 2:
+      if unreleased_.size >= MAX-UNRELEASED: throw (CapacityError "unreleased messages")
+      unreleased_.add message.packet-id
     incoming_.add message
 
   /** Notes that the broker won't send the message again. Returns whether it was known. */
   release-message id/int -> bool:
-    if not unreleased_.contains id: return false
-    unreleased_.remove id
+    unreleased_.remove id --if-absent=: return false
     return true
 
   /** Forgets the messages of the last session. The identifiers now stand for different ones. */

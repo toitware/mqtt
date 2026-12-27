@@ -67,7 +67,7 @@ class LastWill extends v3.LastWill:
     is back by then. The delay has whole seconds, and is only useful together with a
     session expiry; see $SessionOptions.
   */
-  constructor topic/string payload/ByteArray --qos/int --retain/bool=false
+  constructor topic/string payload/io.Data --qos/int=1 --retain/bool=false
       --properties/Properties=Properties
       --delay/Duration=Duration.ZERO:
     if not delay.is-zero:

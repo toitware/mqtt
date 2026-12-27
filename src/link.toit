@@ -142,13 +142,11 @@ class PacketConnection_:
     reader_ = LinkReader_ link
     writer_ = LinkWriter_ link
 
-  read -> Packet?:
-    result/Packet? := null
-    failure := catch: result = wire.read reader_
-    if failure:
-      if failure is MqttError: throw failure
-      throw (ConnectionError "READ_FAILED" failure)
-    return result
+  /** Reads a packet; see $Wire.read. */
+  read --expected-kind/int?=null -> Packet?:
+    failure := catch --unwind=(: it is MqttError):
+      return wire.read reader_ --expected-kind=expected-kind
+    throw (ConnectionError "READ_FAILED" failure)
 
   write packet/Packet -> none:
     bytes := wire.encode packet

@@ -51,8 +51,9 @@ class Bytes:
   uint8 -> int: return (read 1)[0]
   uint16 -> int: return io.BIG-ENDIAN.uint16 (read 2) 0
   uint32 -> int: return io.BIG-ENDIAN.uint32 (read 4) 0
-  data -> ByteArray: return read uint16
-  text -> string: return data.to-string
+  /** Returns a copy, since the data might be kept for much longer than the packet. */
+  data -> ByteArray: return (read uint16).copy
+  text -> string: return (read uint16).to-string
 
   /** Reads a variable byte integer. It must have the shortest possible encoding. */
   varint -> int:

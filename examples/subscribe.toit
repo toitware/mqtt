@@ -9,8 +9,11 @@ main:
       --options=(mqtt.SessionOptions --client-id="display" --clean-session)
   client.start
   defer:
-    client.close --force
+    client.close
     client.wait-closed
-  (client.subscribe "sensor/#").wait
+  subscription := client.subscribe "sensor/#"
+  // The broker can send retained messages before it acknowledges the subscription. This task has
+  // to receive them, and must not wait for the acknowledgment.
+  task:: subscription.wait
   while message := client.receive:
     print "$message.topic: $message.payload.to-string"

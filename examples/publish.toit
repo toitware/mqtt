@@ -9,7 +9,7 @@ main:
       --options=(mqtt.SessionOptions --client-id="sensor" --clean-session)
   client.start
   defer:
-    client.close --force
+    client.close
     client.wait-closed
   with-timeout --ms=30_000:
     client.wait-connected

@@ -23,6 +23,13 @@ The layout of most packets is the same in all versions of the protocol, except t
   that deal with these, and with the other differences.
 */
 class Wire:
+  /**
+  The largest number of filters in one packet.
+
+  Each of them needs much more memory than its encoding.
+  */
+  static MAX-TOPICS ::= 64
+
   /** The largest packet that this codec accepts. */
   max-packet-size/int
 
@@ -40,7 +47,12 @@ class Wire:
   /** The version, as it is written in CONNECT packets. */
   protocol-level -> int: return 4
 
-  read reader/io.Reader -> Packet?:
+  /**
+  Reads a packet. Returns null at the end of the $reader.
+
+  If there is an $expected-kind, then throws before reading the body of any other packet.
+  */
+  read reader/io.Reader --expected-kind/int?=null -> Packet?:
     if not reader.try-ensure-buffered 1: return null
     first := reader.read-byte
     header-size := 1
@@ -57,18 +69,17 @@ class Wire:
     if not terminated: throw (ProtocolError "remaining length exceeds four bytes")
     if size + header-size > max-packet-size: throw (CapacityError "packet bytes")
     kind := first >> 4
+    if expected-kind and kind != expected-kind: throw (ProtocolError "expected packet kind $expected-kind")
     flags := first & 15
     if kind != PublishPacket.TYPE and flags != (fixed-flags_ kind): throw (ProtocolError "reserved flags")
     // Even a malformed body can't consume bytes of the next frame.
     body := Bytes (read-body_ reader size)
     result/Packet? := null
-    failure := catch:
+    failure := catch --unwind=(: it is MqttError or is-memory-error_ it):
       result = decode_ kind flags body
       if not body.is-empty: throw "trailing packet bytes"
       validate_ result
-    if failure:
-      if failure is MqttError or is-memory-error_ failure: throw failure
-      throw (ProtocolError failure)
+    if failure: throw (ProtocolError failure)
     return result
 
   /**
@@ -91,12 +102,10 @@ class Wire:
   encode packet/Packet -> ByteArray:
     // The same rules apply to locally constructed and received packets.
     result/ByteArray? := null
-    failure := catch:
+    failure := catch --unwind=(: it is MqttError or is-memory-error_ it):
       validate_ packet
       result = encode-frame_ packet
-    if failure:
-      if failure is MqttError or is-memory-error_ failure: throw failure
-      throw (ProtocolError failure)
+    if failure: throw (ProtocolError failure)
     if result.size > max-outgoing-size: throw (CapacityError "packet bytes")
     return result
 
@@ -176,6 +185,7 @@ class Wire:
       while not body.is-empty:
         topic := body.text
         options := body.uint8
+        if topics.size == MAX-TOPICS: throw "too many topics"
         topics.add (TopicQos topic --max-qos=(options & 0b11) --options=(options & ~0b11))
       return SubscribePacket topics --packet-id=id --properties=properties
     if kind == SubAckPacket.TYPE:
@@ -186,7 +196,9 @@ class Wire:
       id := body.uint16
       properties := read-properties_ body --kind=kind
       topics := []
-      while not body.is-empty: topics.add body.text
+      while not body.is-empty:
+        if topics.size == MAX-TOPICS: throw "too many topics"
+        topics.add body.text
       return UnsubscribePacket topics --packet-id=id --properties=properties
     if kind == UnsubAckPacket.TYPE:
       return UnsubAckPacket --packet-id=body.uint16
