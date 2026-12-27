@@ -141,7 +141,6 @@ monitor ClientState_:
   finish --failure=null:
     if terminal_: return
     stopping = true
-    terminal_ = true
     online_ = false
     failure_ = failure
     status = failure ? "failed" : "closed"
@@ -152,6 +151,8 @@ monitor ClientState_:
     bytes_ = 0
     event-count_ = 0
     lifetime.complete --failure=failure
+    // Last, so that this can be called again if there isn't enough memory.
+    terminal_ = true
 
   check-open_:
     if stopping: throw (failure_ or MqttError "CLIENT_CLOSED")

@@ -48,7 +48,9 @@ class Wire:
       result = Packet.decode-body_ body-reader --kind=kind --flags=flags --size=size
       if body-reader.try-ensure-buffered 1: throw "trailing packet bytes"
       validate_ result body
-    if failure: throw (ProtocolError failure)
+    if failure:
+      if is-memory-error_ failure: throw failure
+      throw (ProtocolError failure)
     return result
 
   /**
