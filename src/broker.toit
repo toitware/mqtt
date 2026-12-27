@@ -2,21 +2,26 @@
 // Use of this source code is governed by an MIT-style license that can be
 // found in the LICENSE file.
 
+import io
 import .broker-state
 import .completion
 import .errors
 import .link
 import .packets
 import .payload-store
+import .properties
+import .shared-subscriptions
 import .topics
 import .wire
 
-export BrokerLimits PayloadStore MemoryPayloadStore
+export BrokerLimits PayloadStore MemoryPayloadStore StorageError
+export Listener Link TcpListener MqttError ConnectionError ProtocolError CapacityError
 
 monitor BrokerTasks_:
   limit_/int
   links_/List := []
   stopping/bool := false
+  /** Why the broker stopped. */
   failure/any := null
   client-errors/int := 0
   last-client-error/any := null
@@ -36,6 +41,9 @@ monitor BrokerTasks_:
     return links_.copy
   wait:
     await: links_.is-empty
+  /** Waits for the $duration, but not longer than until the broker stops. */
+  pause duration/Duration:
+    try-await --deadline=(Time.monotonic-us + duration.in-us): stopping
 
 /**
 An embedded MQTT 3.1.1 broker with explicit resource budgets.
@@ -47,10 +55,14 @@ One state monitor owns sessions and payload references. Each accepted connection
 Persistent sessions survive network reconnection, but not broker restart. Expiry
   is applied on admission or explicitly with expire-sessions. All payloads are
   bounded, including retained messages and wills. Capacity exhaustion closes an
-  incoming publisher without acknowledging its QoS 1 message. Unpublishable wills
-  increment the dropped-wills statistic.
+  incoming publisher without acknowledging its message. A message with QoS 0 is just
+  not delivered to a subscriber without capacity, and increments the dropped-messages
+  statistic. Unpublishable wills increment the dropped-wills statistic.
 */
 class Broker:
+  static ACCEPT-RETRY-DELAY_ ::= Duration --ms=100
+  static MAX-ACCEPT-FAILURES_ ::= 100
+
   listener_/Listener
   limits_/BrokerLimits
   state_/BrokerState_
@@ -60,14 +72,26 @@ class Broker:
   started_/bool := false
   authenticate_/Lambda?
 
+  /**
+  Constructs a broker. It doesn't accept clients before the call to $start.
+
+  If the $authenticate lambda is given, then it is called with the $ConnectPacket of each
+    client, and returns whether the client is allowed to connect.
+  A client gets the session, and thus the messages, of its $ConnectPacket.client-id. If the
+    clients don't trust each other, then the lambda must also check that the username is allowed
+    to use this identifier. All clients can publish and subscribe to all topics.
+  The $wire and the $shared subscriptions are for brokers of other protocol versions.
+  */
   constructor listener/Listener --limits/BrokerLimits=BrokerLimits
       --store/PayloadStore=MemoryPayloadStore
-      --authenticate/Lambda?=null:
+      --authenticate/Lambda?=null
+      --wire/Wire?=null
+      --shared/SharedSubscriptions?=null:
     listener_ = listener
     limits_ = limits
-    state_ = BrokerState_ limits store
+    state_ = BrokerState_ limits store shared
     tasks_ = BrokerTasks_ limits.connections
-    wire_ = Wire --max-packet-size=limits.packet-bytes
+    wire_ = wire or (Wire --max-packet-size=limits.packet-bytes)
     authenticate_ = authenticate
 
   /** Starts accepting clients. Observe its lifetime with wait-closed. */
@@ -76,13 +100,19 @@ class Broker:
     started_ = true
     task --background:: run_
 
-  /** Stops accepting connections and closes all clients. */
+  /**
+  Stops accepting connections and closes all clients.
+
+  Can be called from a canceled task, for example in a finally clause.
+  */
   close -> none:
-    stop_
-    if not started_:
-      started_ = true
-      failure := catch: state_.close
-      lifetime_.complete --failure=(tasks_.failure or failure)
+    // Monitor calls throw in a canceled task.
+    critical-do --no-respect-deadline:
+      stop_
+      if not started_:
+        started_ = true
+        failure := catch: state_.close
+        lifetime_.complete --failure=(tasks_.failure or failure)
 
   /** Waits for all connection tasks and storage cleanup; throws terminal failure. */
   wait-closed -> none:
@@ -90,16 +120,17 @@ class Broker:
     lifetime_.wait
 
   /** Publishes locally, with the same admission rules as a network publisher. */
-  publish topic/string payload/ByteArray --qos/int=1 --retain/bool=false -> none:
+  publish topic/string payload/io.Data --qos/int=1 --retain/bool=false -> none:
+    publish_ topic payload --qos=qos --retain=retain --properties=null
+
+  publish_ topic/string payload/io.Data --qos/int --retain/bool --properties/Properties? -> none:
     validate-topic topic
-    if qos != 0 and qos != 1: throw "INVALID_ARGUMENT"
+    if not 0 <= qos <= 2: throw "INVALID_ARGUMENT"
     if tasks_.stopping: throw (MqttError "BROKER_CLOSED")
-    packet := PublishPacket topic payload --qos=qos --retain=retain --packet-id=(qos == 1 ? 1 : null)
+    packet := PublishPacket topic (ByteArray.from payload) --qos=qos --retain=retain --packet-id=(qos > 0 ? 1 : null)
+        --properties=properties
     wire_.encode packet
-    failure := catch: state_.publish packet
-    if failure:
-      if failure is StorageError: stop_ --reason=failure
-      throw failure
+    guard-storage_: state_.publish packet Time.monotonic-us
 
   /** Returns bounded-state counts and client failure diagnostics. */
   stats -> Map:
@@ -111,10 +142,13 @@ class Broker:
 
   /** Expires disconnected sessions using a monotonic timestamp. */
   expire-sessions --now/int=Time.monotonic-us:
-    failure := catch: state_.expire now
-    if failure:
-      if failure is StorageError: stop_ --reason=failure
-      throw failure
+    guard-storage_: state_.expire now
+
+  /** Stops the broker if the $block fails because of the storage. */
+  guard-storage_ [block] -> none:
+    defer: | is-exception exception |
+      if is-exception and exception.value is StorageError: stop_ --reason=exception.value
+    block.call
 
   stop_ --reason=null:
     links := tasks_.stop --reason=reason
@@ -122,92 +156,180 @@ class Broker:
     links.do: it.close
 
   run_:
-    failure := catch:
-      while not tasks_.stopping:
-        link := listener_.accept
-        if not link: break
-        if not tasks_.add link:
-          link.close
-          continue
-        serve-background_ link
-    if failure and not tasks_.stopping: stop_ --reason=failure
+    failure := catch: accept-clients_
+    // Nobody catches an exception of this task. It would end the program.
     critical-do:
-      stop_
-      tasks_.wait
-      cleanup-failure := catch: state_.close
-      lifetime_.complete --failure=(tasks_.failure or cleanup-failure)
+      retry-out-of-memory_: stop_ --reason=(tasks_.stopping ? null : failure)
+      retry-out-of-memory_: tasks_.wait
+      cleanup-failure := retry-out-of-memory_: state_.close
+      retry-out-of-memory_: lifetime_.complete --failure=(tasks_.failure or cleanup-failure)
+
+  /**
+  Accepts clients until the broker or the listener is closed.
+
+  A failure can be temporary, for example if there are too many open files. Only gives up if
+    the listener doesn't recover.
+  */
+  accept-clients_ -> none:
+    failures := 0
+    while not tasks_.stopping:
+      failure := catch:
+        link := listener_.accept
+        if not link: return
+        serve-background_ link
+        failures = 0
+      if not failure: continue
+      if tasks_.stopping: return
+      if not is-memory-error_ failure and failures >= MAX-ACCEPT-FAILURES_: throw failure
+      if failures++ == 0: retry-out-of-memory_: tasks_.report failure
+      retry-out-of-memory_: tasks_.pause ACCEPT-RETRY-DELAY_
 
   serve-background_ link/Link:
+    is-added := false
+    defer: | is-exception _ |
+      if is-exception:
+        retry-out-of-memory_: link.close
+        if is-added: retry-out-of-memory_: tasks_.remove link
+    is-added = tasks_.add link
+    if not is-added:
+      link.close
+      return
     task --background::
       failure := catch: serve_ link
       critical-do:
-        link.close
+        retry-out-of-memory_: link.close
         if failure and not tasks_.stopping:
-          tasks_.report failure
-          if failure is StorageError: stop_ --reason=failure
-        tasks_.remove link
+          retry-out-of-memory_: tasks_.report failure
+          if failure is StorageError: retry-out-of-memory_: stop_ --reason=failure
+        retry-out-of-memory_: tasks_.remove link
+
+  // The following methods are the differences between the versions of the protocol. The
+  // broker in 'v5-broker.toit' overrides them.
+
+  /** The codec for a client that sent the given $request. */
+  wire-for_ request/ConnectPacket -> Wire: return wire_
+
+  /** Throws if the client isn't allowed to connect. */
+  authorize_ request/ConnectPacket connection/PacketConnection_ -> none:
+    if authenticate_ and not authenticate_.call request: throw NotAuthorizedError_
+
+  connack_ request/ConnectPacket attachment/Attachment_ connection/PacketConnection_ -> ConnAckPacket:
+    return ConnAckPacket --session-present=attachment.resumed
+
+  /**
+  The answer for a client that can't connect because of the given $failure.
+
+  Returns null to close the connection without an answer.
+  */
+  refusal_ request/ConnectPacket? failure/any -> ConnAckPacket?:
+    if failure is UnsupportedVersionError:
+      return ConnAckPacket --return-code=ConnAckPacket.UNACCEPTABLE-PROTOCOL-VERSION
+    if failure is IdentifierError:
+      return ConnAckPacket --return-code=ConnAckPacket.IDENTIFIER-REJECTED
+    if failure is NotAuthorizedError_:
+      return ConnAckPacket --return-code=ConnAckPacket.NOT-AUTHORIZED
+    return null
+
+  /**
+  The answer for a message that can't be accepted because of the given $failure.
+
+  Returns null to close the connection. This is the only way to tell an MQTT 3.1.1 client.
+  */
+  publish-refusal_ request/ConnectPacket packet/PublishPacket failure/any -> Packet?:
+    return null
+
+  /** Tells the client why its connection is closed. */
+  farewell_ request/ConnectPacket connection/PacketConnection_ failure/any -> none:
 
   serve_ link/Link:
     connection := PacketConnection_ link wire_ --write-timeout=limits_.write-timeout
-    session/BrokerSession_? := null
-    generation := 0
+    request/ConnectPacket? := null
+    attachment/Attachment_? := null
+    failure := catch:
+      with-timeout limits_.handshake-timeout:
+        packet := connection.read --expected-kind=ConnectPacket.TYPE
+        if not packet: throw (ConnectionError "CONNECTION_CLOSED" null)
+        request = packet as ConnectPacket
+        connection.wire = wire-for_ request
+        authorize_ request connection
+      attachment = state_.attach request connection Time.monotonic-us
+    if failure:
+      refusal := refusal_ request failure
+      // The client might be gone. The first failure is the interesting one.
+      if refusal: catch: connection.write refusal
+      if failure is NotAuthorizedError_: return
+      throw failure
+
+    // The session has a copy.
+    request.last-will = null
+    session := attachment.session
+    generation := attachment.generation
     graceful := false
     writer/Task? := null
     writer-failure/any := null
-    try:
-      request/ConnectPacket? := null
-      with-timeout limits_.handshake-timeout:
-        packet := connection.read
-        if packet is not ConnectPacket: throw (ProtocolError "expected CONNECT")
-        request = packet as ConnectPacket
-        if authenticate_ and not authenticate_.call request:
-          connection.write (ConnAckPacket --return-code=ConnAckPacket.NOT-AUTHORIZED)
-          return
-      previous := state_.previous request.client-id
-      if previous: previous.close
-      attached := state_.attach request connection Time.monotonic-us
-      session = attached[0]
-      generation = attached[1]
-      previous = attached[3]
-      if previous: previous.close
-      connection.write (ConnAckPacket --session-present=attached[2])
-      writer = task --background::
-        writer-failure = catch:
-          while entry := state_.next session generation:
-            delivery/Delivery_ := entry[0]
-            connection.write entry[1]
-            state_.sent session generation delivery
-        connection.close
-      while true:
-        packet/Packet? := null
-        timeout := request.keep-alive.is-zero ? limits_.idle-timeout : request.keep-alive * 1.5
-        with-timeout timeout: packet = connection.read
-        if not packet: break
-        if packet is DisconnectPacket:
-          graceful = true
-          break
-        else if packet is PublishPacket:
-          publish := packet as PublishPacket
-          state_.publish-from session generation publish
-          if publish.qos == 1: connection.write (PubAckPacket --packet-id=publish.packet-id)
-        else if packet is SubscribePacket:
-          subscribe := packet as SubscribePacket
-          qos := state_.subscribe session generation subscribe
-          connection.write (SubAckPacket --packet-id=subscribe.packet-id --qos=qos)
-        else if packet is UnsubscribePacket:
-          unsubscribe := packet as UnsubscribePacket
-          state_.unsubscribe session generation unsubscribe
-          connection.write (UnsubAckPacket --packet-id=unsubscribe.packet-id)
-        else if packet is PubAckPacket:
-          state_.ack session generation (packet as PubAckPacket)
-        else if packet is PingReqPacket:
-          connection.write PingRespPacket
-        else:
-          throw (ProtocolError "unexpected client packet")
-    finally:
-      critical-do:
-        if writer: writer.cancel
-        connection.close
-        if session:
-          state_.detach session generation Time.monotonic-us --graceful=(graceful or tasks_.stopping)
-        if writer-failure is StorageError: stop_ --reason=writer-failure
+    defer: critical-do:
+      if writer: writer.cancel
+      retry-out-of-memory_: connection.close
+      failure = retry-out-of-memory_:
+        state_.detach session generation Time.monotonic-us --graceful=(graceful or tasks_.stopping)
+      if writer-failure is StorageError: failure = writer-failure
+      if failure is StorageError: retry-out-of-memory_: stop_ --reason=failure
+
+    connection.write (connack_ request attachment connection)
+    // Not before CONNACK, which must be the first packet.
+    defer: | is-exception exception |
+      if is-exception: farewell_ request connection exception.value
+    writer = task --background::
+      writer-failure = catch:
+        write-deliveries_ session generation connection
+        farewell_ request connection (ConnectionError "REPLACED_CONNECTION" null)
+      retry-out-of-memory_: connection.close
+    timeout := request.keep-alive.is-zero ? limits_.idle-timeout : request.keep-alive * 1.5
+    while true:
+      packet/Packet? := null
+      with-timeout timeout: packet = connection.read
+      if not packet: return
+      if packet is DisconnectPacket:
+        // Any other reason code of an MQTT 5 client asks for its will to be published.
+        expiry := packet.properties ? packet.properties[Properties.SESSION-EXPIRY] : null
+        if expiry: state_.set-expiry session generation expiry
+        graceful = (packet as DisconnectPacket).reason-code == 0
+        return
+      answer := handle-packet_ packet request session generation connection
+      if answer: connection.write answer
+
+  /** Sends messages until the connection isn't the current one of the session anymore. */
+  write-deliveries_ session/BrokerSession_ generation/int connection/PacketConnection_ -> none:
+    while entry := state_.next session generation:
+      // Skip messages that are too large for the client.
+      failure := catch --unwind=(: it is not CapacityError): connection.write entry[1]
+      state_.sent session generation entry[0] --accept=(not failure)
+
+  /** Returns the answer to the $packet of a client, or null if there is none. */
+  handle-packet_ packet/Packet request/ConnectPacket session/BrokerSession_ generation/int
+      connection/PacketConnection_ -> Packet?:
+    if packet is PublishPacket:
+      publish := packet as PublishPacket
+      failure := catch --unwind=(: not publish-refusal_ request publish it):
+        state_.publish-from session generation publish Time.monotonic-us
+      if publish.qos == 0: return null
+      if failure: return publish-refusal_ request publish failure
+      if publish.qos == 2: return PubRecPacket --packet-id=publish.packet-id
+      return PubAckPacket --packet-id=publish.packet-id
+    if packet is SubscribePacket:
+      codes := state_.subscribe session generation (packet as SubscribePacket) Time.monotonic-us
+      return SubAckPacket --packet-id=packet.packet-id --qos=codes
+    if packet is UnsubscribePacket:
+      codes := state_.unsubscribe session generation (packet as UnsubscribePacket)
+      return UnsubAckPacket --packet-id=packet.packet-id --reason-codes=codes
+    if packet is PubRelPacket:
+      is-known := state_.release-message session generation packet.packet-id
+      return PubCompPacket --packet-id=packet.packet-id --reason-code=(is-known ? 0 : PublishResponsePacket.UNKNOWN-ID)
+    if packet is PublishResponsePacket:
+      return state_.ack session generation (packet as PublishResponsePacket)
+    if packet is PingReqPacket: return PingRespPacket
+    throw (ProtocolError "unexpected client packet")
+
+class NotAuthorizedError_ extends MqttError:
+  constructor:
+    super "NOT_AUTHORIZED"

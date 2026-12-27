@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 import crypto.sha256 show sha256
+import .errors
 import .payload-store
 
 /**
@@ -34,15 +35,14 @@ class FilePayloadStore implements PayloadStore:
     if entries_.contains key: throw "DUPLICATE_PAYLOAD_KEY"
     pending := "$(key).pending"
     name := "$(key).payload"
-    success := false
-    try:
-      digest := sha256 bytes
-      files_.write pending bytes
-      files_.rename pending name
-      entries_[key] = [bytes.size, digest]
-      success = true
-    finally:
-      if not success: catch: files_.remove pending
+    defer: | is-exception _ |
+      if is-exception:
+        entries_.remove key
+        catch: files_.remove pending
+    // First, so that there is no file without an entry.
+    entries_[key] = [bytes.size, sha256 bytes]
+    files_.write pending bytes
+    files_.rename pending name
 
   get key/int -> ByteArray:
     entry := entries_[key]
@@ -72,7 +72,7 @@ class CachedPayloadStore implements PayloadStore:
 
   put key/int bytes/ByteArray -> none:
     backing_.put key bytes
-    cache_ key bytes
+    try-cache_ key bytes
 
   get key/int -> ByteArray:
     cached/ByteArray? := cache_.get key
@@ -81,7 +81,7 @@ class CachedPayloadStore implements PayloadStore:
       cache_[key] = cached
       return ByteArray.from cached
     bytes := backing_.get key
-    cache_ key bytes
+    try-cache_ key bytes
     return bytes
 
   remove key/int -> none:
@@ -90,13 +90,17 @@ class CachedPayloadStore implements PayloadStore:
       cached-bytes -= cache_[key].size
       cache_.remove key
 
+  /** Adds the $bytes to the cache, unless there isn't enough memory for them. */
+  try-cache_ key/int bytes/ByteArray:
+    catch --unwind=(: not is-memory-error_ it): cache_ key bytes
+
   cache_ key/int bytes/ByteArray:
     if cache_.contains key:
       cached-bytes -= cache_[key].size
       cache_.remove key
     if bytes.size > budget_ or budget_ == 0: return
     while not cache_.is-empty and cached-bytes + bytes.size > budget_:
-      oldest := cache_.keys.first
+      oldest := cache_.first
       cached-bytes -= cache_[oldest].size
       cache_.remove oldest
     cache_[key] = ByteArray.from bytes
