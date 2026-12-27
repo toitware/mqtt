@@ -2,103 +2,37 @@
 // Use of this source code is governed by an MIT-style license that can be
 // found in the LICENSE file.
 
-import io
-
 import .last-will
+import .properties
 import .topic-qos
+import .wire // For toitdoc.
 
-interface AckPacket:
-  packet-id -> int
+/**
+A control packet.
 
+Packets are plain data, and are the same for all protocol versions. The wire of a
+  connection knows how a version represents them; see $Wire.encode and $Wire.read.
+*/
 abstract class Packet:
   type/int
-  flags/int
 
-  constructor .type --.flags=0:
+  /** The identifier of packets that are acknowledged, and of the acknowledgments. */
+  packet-id/int? := null
 
-  static decode-frame_ reader/io.Reader -> Packet?:
-    if not reader.try-ensure-buffered 1: return null
-    byte1 := reader.read-byte
-    kind := byte1 >> 4
-    flags := byte1 & 0xf
-    size := 0
-    for i := 0; i < 4; i++:
-      byte := reader.read-byte
-      size |= (byte & 0x7f) << (i * 7)
-      if byte & 0x80 == 0: break
-    if kind == ConnectPacket.TYPE:
-      return ConnectPacket.deserialize_ reader
-    if kind == ConnAckPacket.TYPE:
-      return ConnAckPacket.deserialize_ reader
-    if kind == PublishPacket.TYPE:
-      return PublishPacket.deserialize_ reader size flags
-    if kind == PubAckPacket.TYPE:
-      return PubAckPacket.deserialize_ reader
-    if kind == SubscribePacket.TYPE:
-      return SubscribePacket.deserialize_ reader size
-    if kind == SubAckPacket.TYPE:
-      return SubAckPacket.deserialize_ reader size
-    if kind == UnsubscribePacket.TYPE:
-      return UnsubscribePacket.deserialize_ reader size
-    if kind == UnsubAckPacket.TYPE:
-      return UnsubAckPacket.deserialize_ reader
-    if kind == PingRespPacket.TYPE:
-      return PingRespPacket.deserialize_ reader
-    if kind == PingReqPacket.TYPE:
-      return PingReqPacket.deserialize_ reader
-    if kind == DisconnectPacket.TYPE:
-      return DisconnectPacket.deserialize_ reader
+  /**
+  The properties of an MQTT 5 packet.
 
-    throw "invalid packet kind: $kind"
+  Always null for MQTT 3.1.1, and never null in a packet that was read from an MQTT 5
+    connection. Programs that only use MQTT 3.1.1 never create an instance of
+    $Properties, and thus don't contain any of its code.
+  */
+  properties/Properties? := ?
 
-  abstract variable-header -> ByteArray
+  constructor .type --.packet-id=null --.properties=null:
 
-  abstract payload -> ByteArray
-
-  serialize -> ByteArray:
-    buffer := io.Buffer
-    buffer.write-byte type << 4 | flags
-
-    header := variable-header
-    payload := payload
-
-    encode-length buffer header.size + payload.size
-
-    buffer.write header
-    buffer.write payload
-
-    return buffer.bytes
-
-  static encode-length buffer/io.Buffer length/int:
-    if length == 0:
-      buffer.write-byte 0
-      return
-
-    while length > 0:
-      byte := length & 0x7f
-      length >>= 7
-      if length > 0: byte |= 0x80
-      buffer.write-byte byte
-
-  static encode-string buffer/io.Buffer str/string:
-    buffer.big-endian.write-uint16 str.size
-    buffer.write str
-
-  static encode-uint16 value/int -> ByteArray:
-    result := ByteArray 2
-    io.BIG-ENDIAN.put-uint16 result 0 value
-    return result
-
-  static encode-uint16 buffer/io.Buffer value/int:
-    buffer.big-endian.write-uint16 value
-
-  static decode-string reader/io.Reader -> string:
-    length := decode-uint16 reader
-    return reader.read-string length
-
-  static decode-uint16 reader/io.Reader -> int:
-    length-bytes := reader.read-bytes 2
-    return io.BIG-ENDIAN.uint16 length-bytes 0
+/** A packet that acknowledges a packet of the receiver, which has the same identifier. */
+interface AckPacket:
+  packet-id -> int?
 
 class ConnectPacket extends Packet:
   static TYPE ::= 1
@@ -107,68 +41,12 @@ class ConnectPacket extends Packet:
   clean-session /bool
   username /string?
   password /string?
-  keep-alive /Duration?
+  keep-alive /Duration
   last-will /LastWill?
 
-  constructor .client-id --.clean-session --.username --.password --.keep-alive --.last-will:
-    super TYPE
-
-  constructor.deserialize_ reader/io.Reader:
-    protocol := Packet.decode-string reader
-    if protocol != "MQTT": throw "UNEQUAL PROTOCOL $protocol"
-    level := reader.read-byte
-    if level != 4: throw "UNEXPECTED PROTOCOL LEVEL: $level"
-    connect-flags := reader.read-byte
-    clean-session = connect-flags & 0b0000_0010 != 0
-    has-username := connect-flags & 0b1000_0000 != 0
-    has-password := connect-flags & 0b0100_0000 != 0
-    has-last-will := connect-flags & 0b0000_0100 != 0
-    last-will-remain := connect-flags & 0b0010_0000 != 0
-    last-will-qos := (connect-flags >> 3) & 0b11
-
-    keep-alive = Duration --s=(Packet.decode-uint16 reader)
-
-    client-id = Packet.decode-string reader
-    if has-last-will:
-      last-will-topic := Packet.decode-string reader
-      last-will-payload-size := Packet.decode-uint16 reader
-      last-will-payload := reader.read-bytes last-will-payload-size
-      last-will = LastWill last-will-topic last-will-payload --qos=last-will-qos --retain=last-will-remain
-    else:
-      last-will = null
-
-    username = has-username ? Packet.decode-string reader : null
-    password = has-password ? Packet.decode-string reader : null
-
-    super TYPE
-
-  variable-header -> ByteArray:
-    connect-flags := 0
-    if clean-session: connect-flags |= 0b0000_0010
-    if username:      connect-flags |= 0b1000_0000
-    if password:      connect-flags |= 0b0100_0000
-    if last-will:
-      connect-flags                 |= 0b0000_0100
-      connect-flags                 |= last-will.qos << 3
-      if last-will.retain:
-        connect-flags               |= 0b0010_0000
-
-
-    data := #[0, 4, 'M', 'Q', 'T', 'T', 4, connect-flags, 0, 0]
-    io.BIG-ENDIAN.put-uint16 data 8 keep-alive.in-s
-    return data
-
-  payload -> ByteArray:
-    buffer := io.Buffer
-    Packet.encode-string buffer client-id
-    if last-will:
-      Packet.encode-string buffer last-will.topic
-      Packet.encode-uint16 buffer last-will.payload.size
-      buffer.write last-will.payload
-
-    if username: Packet.encode-string buffer username
-    if password: Packet.encode-string buffer password
-    return buffer.bytes
+  constructor .client-id --.clean-session --.username --.password --.keep-alive --.last-will
+      --properties/Properties?=null:
+    super TYPE --properties=properties
 
   stringify -> string:
     return "Connect: $client-id"
@@ -177,6 +55,7 @@ class ConnectPacket extends Packet:
         + " $(username ? "with-username-$username" : "no-username")"
         + " $(password ? "with-password" : "no-password")"
         + " $keep-alive"
+
 class ConnAckPacket extends Packet:
   static TYPE ::= 2
 
@@ -186,83 +65,39 @@ class ConnAckPacket extends Packet:
   static BAD-USERNAME-OR-PASSWORD ::= 0x04
   static NOT-AUTHORIZED ::= 0x05
 
+  /** One of the constants of this class, or an MQTT 5 reason code. Zero for success. */
   return-code /int
   session-present /bool
 
-  constructor --.return-code=0 --.session-present=false:
-    super TYPE
-
-  constructor.deserialize_ reader/io.Reader:
-    data := reader.read-bytes 2
-    session-present = data[0] & 0x01 != 0
-    return-code = data[1]
-    super TYPE
-
-  variable-header -> ByteArray:
-    return #[ session-present ? 1 : 0, return-code]
-
-  payload -> ByteArray: return #[]
+  constructor --.return-code=0 --.session-present=false --properties/Properties?=null:
+    super TYPE --properties=properties
 
   stringify -> string:
     return "ConnAck: $return-code $session-present"
 
 class PublishPacket extends Packet:
-  static ID-BIT-SIZE ::= 16
   static TYPE ::= 3
 
   topic /string
-  packet-id /int?
+  payload /ByteArray
+  qos /int
+  retain /bool
+  /** Whether this packet might have been sent before. */
+  duplicate /bool := ?
 
-  payload/ByteArray
+  constructor .topic .payload --.qos --.retain --packet-id/int? --.duplicate=false
+      --properties/Properties?=null:
+    super TYPE --packet-id=packet-id --properties=properties
 
-  constructor.deserialize_ reader/io.Reader size/int flags/int:
-    qos := (flags & 0b0110) >> 1
-    topic = Packet.decode-string reader
-    size -= 2 + topic.size
-    packet-id = qos > 0 ? Packet.decode-uint16 reader : null
-    if qos > 0: size -= 2
-    if size < 0: throw "INVALID_PUBLISH_LENGTH"
-    payload = reader.read-bytes size
-    super TYPE --flags=flags
+  /** Returns a copy with a different $topic and different $properties. */
+  with topic/string properties/Properties? -> PublishPacket:
+    return PublishPacket topic payload --qos=qos --retain=retain --packet-id=packet-id
+        --duplicate=duplicate
+        --properties=properties
 
-  constructor .topic .payload --qos/int --retain/bool --.packet-id --duplicate=false:
-    super TYPE --flags=(duplicate ? 8 : 0) | (qos << 1) | (retain ? 1 : 0)
-
-  variable-header -> ByteArray:
-    buffer := io.Buffer
-    Packet.encode-string buffer topic
-    if packet-id: Packet.encode-uint16 buffer packet-id
-    return buffer.bytes
-
-  retain -> bool: return flags & 0b1 != 0
-  qos -> int: return (flags >> 1) & 0b11
-  duplicate -> bool: return flags & 0b1000 != 0
-
-  /**
-  Creates a new packet with the provided parameters replacing the current values.
-
-  Optional arguments don't work if one wants to pass in null. As such, the
-    $packet-id must be given as integer. If the packet-id should be null, then '-1' should
-    be used instead.
-  */
-  with -> PublishPacket
-      --topic/string?=null
-      --payload/ByteArray?=null
-      --qos/int?=null
-      --retain/bool?=null
-      --packet-id/int=-2
-      --duplicate/bool?=null:
-    new-packet-id /int? := ?
-    if packet-id == -2: new-packet-id = this.packet-id
-    else if packet-id == -1: new-packet-id = null
-    else: new-packet-id = packet-id
-    return PublishPacket
-        topic or this.topic
-        payload or this.payload
-        --qos = qos or this.qos
-        --retain = retain != null ? retain : this.retain
-        --packet-id = new-packet-id
-        --duplicate = duplicate != null ? duplicate : this.duplicate
+  /** The number of bytes that are charged to a queue that contains this packet. */
+  content-size -> int:
+    return topic.size + payload.size + (properties ? properties.byte-size : 0)
 
   stringify -> string:
     result := "Publish$(packet-id ? "($packet-id)" : "")"
@@ -280,58 +115,64 @@ class PublishPacket extends Packet:
       result += " ..."
     return result
 
-class PubAckPacket extends Packet implements AckPacket:
+/** A packet of the handshake that acknowledges a $PublishPacket. */
+abstract class PublishResponsePacket extends Packet:
+  /** The MQTT 5 reason code if the receiver doesn't know the packet identifier. */
+  static UNKNOWN-ID ::= 0x92
+
+  /** An MQTT 5 reason code. Always zero for MQTT 3.1.1. */
+  reason-code /int
+
+  constructor type/int --packet-id/int --.reason-code --properties/Properties?:
+    super type --packet-id=packet-id --properties=properties
+
+/** The answer to a message with QoS 1. */
+class PubAckPacket extends PublishResponsePacket implements AckPacket:
   static TYPE ::= 4
 
-  packet-id/int
-
-  constructor --.packet-id:
-    super TYPE
-
-  constructor.deserialize_ reader/io.Reader:
-    packet-id = Packet.decode-uint16 reader
-    super TYPE
-
-  variable-header -> ByteArray:
-    return Packet.encode-uint16 packet-id
-
-  payload -> ByteArray: return #[]
+  constructor --packet-id/int --reason-code/int=0 --properties/Properties?=null:
+    super TYPE --packet-id=packet-id --reason-code=reason-code --properties=properties
 
   stringify -> string:
     return "PubAck($packet-id)"
 
+/** The answer to a message with QoS 2. The receiver now owns the message. */
+class PubRecPacket extends PublishResponsePacket implements AckPacket:
+  static TYPE ::= 5
+
+  constructor --packet-id/int --reason-code/int=0 --properties/Properties?=null:
+    super TYPE --packet-id=packet-id --reason-code=reason-code --properties=properties
+
+  stringify -> string:
+    return "PubRec($packet-id)"
+
+/** The answer to a $PubRecPacket. The sender won't send the message again. */
+class PubRelPacket extends PublishResponsePacket:
+  static TYPE ::= 6
+
+  constructor --packet-id/int --reason-code/int=0 --properties/Properties?=null:
+    super TYPE --packet-id=packet-id --reason-code=reason-code --properties=properties
+
+  stringify -> string:
+    return "PubRel($packet-id)"
+
+/** The answer to a $PubRelPacket. The packet identifier can be used again. */
+class PubCompPacket extends PublishResponsePacket implements AckPacket:
+  static TYPE ::= 7
+
+  constructor --packet-id/int --reason-code/int=0 --properties/Properties?=null:
+    super TYPE --packet-id=packet-id --reason-code=reason-code --properties=properties
+
+  stringify -> string:
+    return "PubComp($packet-id)"
+
 class SubscribePacket extends Packet:
   static TYPE ::= 8
 
-  topics/List/*<TopicFilter>*/
-  packet-id/int
+  topics/List/*<TopicQos>*/
 
-  constructor .topics --.packet-id:
-    super TYPE --flags=0b0010
-
-  constructor.deserialize_ reader/io.Reader size/int:
-    consumed := 0
-    packet-id = Packet.decode-uint16 reader
-    consumed += 2
-    topics = []
-    while consumed < size:
-      topic := Packet.decode-string reader
-      consumed += 2 + topic.size
-      max-qos := reader.read-byte
-      consumed++
-      topic-qos := TopicQos topic --max-qos=max-qos
-      topics.add topic-qos
-    super TYPE --flags=0b0010
-
-  variable-header -> ByteArray:
-    return Packet.encode-uint16 packet-id
-
-  payload -> ByteArray:
-    buffer := io.Buffer
-    topics.do: | topic-qos/TopicQos |
-      Packet.encode-string buffer topic-qos.topic
-      buffer.write-byte topic-qos.max-qos
-    return buffer.bytes
+  constructor .topics --packet-id/int --properties/Properties?=null:
+    super TYPE --packet-id=packet-id --properties=properties
 
   stringify -> string:
     result := "Subscribe($packet-id)"
@@ -342,25 +183,13 @@ class SubscribePacket extends Packet:
 class SubAckPacket extends Packet implements AckPacket:
   static TYPE ::= 9
 
-  /** The qos value for a failed subscription. */
+  /** The qos value for a failed subscription. Larger values are MQTT 5 reason codes. */
   static FAILED-SUBSCRIPTION-QOS ::= 0x80
 
-  packet-id /int
   qos /List  // The list of qos matches the list of topics from the SubPacket.
 
-  constructor --.packet-id --.qos:
-    super TYPE
-
-  constructor.deserialize_ reader/io.Reader size/int:
-    packet-id = Packet.decode-uint16 reader
-    size -= 2
-    qos = List size: reader.read-byte
-    super TYPE
-
-  variable-header -> ByteArray:
-    return Packet.encode-uint16 packet-id
-
-  payload -> ByteArray: return ByteArray qos.size: qos[it]
+  constructor --packet-id/int --.qos --properties/Properties?=null:
+    super TYPE --packet-id=packet-id --properties=properties
 
   stringify -> string:
     return "SubAck($packet-id)"
@@ -369,53 +198,24 @@ class UnsubscribePacket extends Packet:
   static TYPE ::= 10
 
   topics/List/*<string>*/
-  packet-id/int
 
-  constructor.deserialize_ reader/io.Reader size/int:
-    consumed := 0
-    packet-id = Packet.decode-uint16 reader
-    consumed += 2
-    topics = []
-    while consumed < size:
-      topic := Packet.decode-string reader
-      consumed += 2 + topic.size
-      topics.add topic
-    super TYPE --flags=0b0010
-
-  constructor .topics --.packet-id:
-    super TYPE --flags=0b0010
-
-  variable-header -> ByteArray:
-    return Packet.encode-uint16 packet-id
-
-  payload -> ByteArray:
-    buffer := io.Buffer
-    topics.do: | topic-qos/string |
-      Packet.encode-string buffer topic-qos
-    return buffer.bytes
+  constructor .topics --packet-id/int --properties/Properties?=null:
+    super TYPE --packet-id=packet-id --properties=properties
 
   stringify -> string:
     result := "Unsubscribe($packet-id)"
-    topics.do: | topic-qos/string |
-      result += " $topic-qos"
+    topics.do: | topic/string |
+      result += " $topic"
     return result
 
 class UnsubAckPacket extends Packet implements AckPacket:
   static TYPE ::= 11
 
-  packet-id /int
+  /** One MQTT 5 reason code for each topic. Not sent to, and empty from, MQTT 3.1.1 peers. */
+  reason-codes /List
 
-  constructor --.packet-id:
-    super TYPE
-
-  constructor.deserialize_ reader/io.Reader:
-    packet-id = Packet.decode-uint16 reader
-    super TYPE
-
-  variable-header -> ByteArray:
-    return Packet.encode-uint16 packet-id
-
-  payload -> ByteArray: return #[]
+  constructor --packet-id/int --.reason-codes=[] --properties/Properties?=null:
+    super TYPE --packet-id=packet-id --properties=properties
 
   stringify -> string:
     return "UnsubAck($packet-id)"
@@ -426,15 +226,6 @@ class PingReqPacket extends Packet:
   constructor:
     super TYPE
 
-  constructor.deserialize_ reader/io.Reader:
-    super TYPE
-
-  variable-header -> ByteArray:
-    return #[]
-
-  payload -> ByteArray:
-    return #[]
-
   stringify -> string:
     return "Ping request"
 
@@ -444,32 +235,34 @@ class PingRespPacket extends Packet:
   constructor:
     super TYPE
 
-  constructor.deserialize_ reader/io.Reader:
-    super TYPE
-
-  variable-header -> ByteArray:
-    return #[]
-
-  payload -> ByteArray:
-    return #[]
-
   stringify -> string:
     return "Ping response"
 
 class DisconnectPacket extends Packet:
   static TYPE ::= 14
 
-  constructor:
-    super TYPE
+  /** An MQTT 5 reason code. Always zero for MQTT 3.1.1. */
+  reason-code /int
 
-  constructor.deserialize_ reader/io.Reader:
-    super TYPE
-
-  variable-header -> ByteArray:
-    return #[]
-
-  payload -> ByteArray:
-    return #[]
+  constructor --.reason-code=0 --properties/Properties?=null:
+    super TYPE --properties=properties
 
   stringify -> string:
     return "Disconnect"
+
+/** A step of an exchange that authenticates the client. Only exists in MQTT 5. */
+class AuthPacket extends Packet:
+  static TYPE ::= 15
+
+  static SUCCESS ::= 0x00
+  static CONTINUE ::= 0x18
+  static REAUTHENTICATE ::= 0x19
+
+  /** One of the constants of this class. */
+  reason-code /int
+
+  constructor --.reason-code --properties/Properties?:
+    super TYPE --properties=properties
+
+  stringify -> string:
+    return "Auth: $reason-code"

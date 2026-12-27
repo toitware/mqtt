@@ -55,23 +55,21 @@ class TcpConnector implements Connector:
   open -> Link:
     network/net.Interface? := null
     socket/tcp.Socket? := null
-    success := false
-    try:
-      network = net-open_.call
-      socket = network.tcp-connect host_ port_
-      if use-tls_:
-        socket = tls.Socket.client socket --server-name=(server-name_ or host_)
-            --root-certificates=roots_
-            --certificate=certificate_
-      socket.no-delay = true
-      result := SocketLink socket --network=network
-      success = true
-      return result
-    finally:
-      if not success:
-        critical-do:
-          if socket: catch: socket.close
-          if network: catch: network.close
+    defer: | is-exception _ |
+      // Closing the network is an RPC. If the attempt ran into a timeout, then it
+      // would be aborted, and the network would never be released.
+      if is-exception: critical-do --no-respect-deadline:
+        if socket: retry-out-of-memory_: socket.close
+        if network: retry-out-of-memory_: network.close
+
+    network = net-open_.call
+    socket = network.tcp-connect host_ port_
+    if use-tls_:
+      socket = tls.Socket.client socket --server-name=(server-name_ or host_)
+          --root-certificates=roots_
+          --certificate=certificate_
+    socket.no-delay = true
+    return SocketLink socket --network=network
 
 /** Adapts a socket, optionally taking ownership of its network interface. */
 class SocketLink implements Link:
@@ -86,8 +84,8 @@ class SocketLink implements Link:
   close -> none:
     if closed_: return
     closed_ = true
-    catch: socket_.close
-    if network_: catch: network_.close
+    retry-out-of-memory_: socket_.close
+    if network_: retry-out-of-memory_: network_.close
 
 /** Adapts a listening socket; its network interface remains owned by the caller. */
 class TcpListener implements Listener:
@@ -116,8 +114,13 @@ class LinkWriter_ extends io.Writer:
   link_/Link
   constructor .link_:
   try-write_ data/io.Data from/int to/int -> int:
-    bytes := ByteArray (to - from)
-    data.write-to-byte-array bytes --at=0 from to
+    bytes/ByteArray := ?
+    if data is ByteArray:
+      // Don't copy the rest of the data after every partial write.
+      bytes = (data as ByteArray)[from..to]
+    else:
+      bytes = ByteArray (to - from)
+      data.write-to-byte-array bytes --at=0 from to
     count := link_.write bytes
     if count <= 0 or count > bytes.size: throw "INVALID_WRITE_PROGRESS"
     return count
@@ -125,28 +128,30 @@ class LinkWriter_ extends io.Writer:
 /** One connection's codec and writer lock, with no reconnection policy. */
 class PacketConnection_:
   link/Link
-  wire_/Wire
+  /** The codec. The broker only knows which version a client uses after its first packet. */
+  wire/Wire := ?
+  /** How the client is authenticated. Only used by the broker for MQTT 5. */
+  authentication/any := null
   reader_/io.Reader
   writer_/io.Writer
   writing_/monitor.Mutex := monitor.Mutex
   write-timeout_/Duration
 
-  constructor .link wire/Wire --write-timeout/Duration:
-    wire_ = wire
+  constructor .link .wire --write-timeout/Duration:
     write-timeout_ = write-timeout
     reader_ = LinkReader_ link
     writer_ = LinkWriter_ link
 
   read -> Packet?:
     result/Packet? := null
-    failure := catch: result = wire_.read reader_
+    failure := catch: result = wire.read reader_
     if failure:
       if failure is MqttError: throw failure
       throw (ConnectionError "READ_FAILED" failure)
     return result
 
   write packet/Packet -> none:
-    bytes := wire_.encode packet
+    bytes := wire.encode packet
     failure := catch:
       with-timeout write-timeout_:
         writing_.do: writer_.write bytes
