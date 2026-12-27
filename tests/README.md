@@ -18,15 +18,27 @@ Each named function describes a behavior. Files group behaviors by boundary:
 - `lifetime-test`: persistent completion, concurrent observers, fake timestamps.
 - `client-test`: delivery, reconnection, session restoration, shutdown, rejection.
 - `client-failures-test`: ACK during writes, uncertain writes, backoff cancellation,
-  exhaustion, authentication, bounded inboxes, missing PINGRESP.
+  exhaustion, authentication, delayed acknowledgments, missing PINGRESP.
+- `backpressure-test`: large messages, slow, stuck, canceled, and several consumers, bounded inboxes,
+  closing and losing the connection while the reader is paused, default limits.
 - `broker-test`: offline capacity, retained ownership, malformed clients, expiry,
   wills, connection/subscription limits, connection replacement.
 - `file-store-test`: real files, cache eviction, corruption, failed writes, quotas,
   and background storage failure terminating the broker lifetime.
-- `interop.toit`: the client against Mosquitto and Mosquitto clients against the broker.
+- `retry-out-of-memory-test`: trying again while the heap is full.
+- `qos-2-test`: both directions of the handshake, interrupted after each step.
+- `log-test`: what the client and the broker log, and that nobody can forge a line.
+- `wire-v5-test`, `client-v5-test`, `broker-v5-test`: the same boundaries for MQTT 5. The
+  expected bytes in `wire-v5-test` are written by hand, following the specification.
+- `tree-shaking.toit`: programs for MQTT 3.1.1 don't contain code for MQTT 5.
+- `out-of-memory.toit`: the broker recovers after the heap was full. It must be started
+  manually, since it needs an SDK where tasks can end without memory.
+- `interop.toit`: the clients against Mosquitto and Mosquitto clients against the brokers.
 
 Pure keepalive tests advance timestamps. One client test exercises the real ping
-deadline through the scheduler; it waits for packets/results and does not sleep.
+deadline through the scheduler; it waits for packets/results and does not sleep. The
+backpressure tests need slow consumers, and sleep for that. `broker-v5-test` waits for
+expiry times, which are at least a second.
 Protocol scenarios use bounded outer deadlines as deadlock guards. No test depends
 on counting arbitrary scheduler yields to infer that a broker is idle.
 
