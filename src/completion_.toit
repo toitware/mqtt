@@ -24,6 +24,16 @@ monitor Completion_ implements Receipt:
     if failure_: throw failure_
     return value_
 
+  /**
+  Waits for completion, but doesn't throw the failure of the operation.
+
+  Waits at most until the $deadline, if there is one. Returns whether the operation has completed.
+  */
+  wait-done --deadline/int?=null -> bool:
+    if deadline: return try-await --deadline=deadline: done_
+    await: done_
+    return true
+
   /** Whether this operation has completed. */
   is-complete -> bool:
     return done_
