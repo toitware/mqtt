@@ -13,9 +13,7 @@ main:
   client := mqtt.Client --connector=(mqtt.TcpConnector --host="localhost")
       --options=(mqtt.SessionOptions --client-id="sensor" --clean-session)
   client.start
-  defer:
-    client.close --force
-    client.wait-closed
+  defer: client.close
   with-timeout --ms=30_000:
     client.wait-connected
     delivery := client.publish "sensor/temperature" "21.5"
@@ -30,7 +28,8 @@ pending across reconnection, including an uncertain write. A message with QoS 1 
 delivered more than once. One with QoS 2 isn't, as long as the broker keeps the session. Timing out on `receipt.wait` does not cancel delivery.
 
 `start` runs the protocol owner in the background. `wait-closed` observes the
-client's lifetime: normal close returns, terminal failure throws its stored cause.
+client's lifetime: normal close returns, terminal failure throws its stored cause. `close` also waits
+until everything is cleaned up, but never throws, so that it can be used in a `defer`.
 All pending operations observe terminal failure too. `receive` drains complete
 accepted messages, then returns null for normal closure or throws on failure.
 It is safe to publish while processing an incoming message; application handlers
@@ -64,7 +63,7 @@ The owner restores desired subscriptions when the broker loses its session and
 replays pending messages with QoS 1 and 2. Keepalive zero disables pings; otherwise a missing
 PINGRESP closes the attempt. There is no implicit PUBACK delivery deadline:
 applications can bound receipt waits and explicitly close if their delivery policy
-requires abandoning the client. `close` requests bounded graceful shutdown;
+requires abandoning the client. `close` is a bounded graceful shutdown;
 `close --force` aborts the attempt. Both wake blocked admission calls. Neither
 promises to flush all unacknowledged messages before closing.
 
@@ -84,9 +83,7 @@ main:
       --options=(mqtt.SessionOptions --client-id="sensor" --clean-session
           --session-expiry=(Duration --m=10))
   client.start
-  defer:
-    client.close
-    client.wait-closed
+  defer: client.close
   properties := mqtt.Properties --content-type="text/plain" --expiry=(Duration --m=1)
   (client.publish "sensor/temperature" "21.5" --properties=properties).wait
 ```
@@ -127,9 +124,7 @@ main:
   broker := server.Broker (mqtt.TcpListener (network.tcp-listen 1883))
       --limits=(server.BrokerLimits --connections=4 --payload-bytes=32_768)
   broker.start
-  defer:
-    broker.close
-    broker.wait-closed
+  defer: broker.close
   broker.wait-closed
 ```
 

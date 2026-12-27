@@ -19,28 +19,32 @@ export Listener Link TcpListener MqttError ConnectionError ProtocolError Capacit
 
 monitor BrokerTasks_:
   limit_/int
-  links_/List := []
+  /** A $ServedClient_ for each connection. */
+  clients_/List := []
   stopping/bool := false
   /** Why the broker stopped. */
   failure/any := null
   client-errors/int := 0
   last-client-error/any := null
   constructor .limit_:
-  add link/Link -> bool:
-    if stopping or links_.size >= limit_: return false
-    links_.add link
+  add client/ServedClient_ -> bool:
+    if stopping or clients_.size >= limit_: return false
+    clients_.add client
     return true
-  remove link/Link:
-    links_.remove link
+  remove client/ServedClient_:
+    clients_.remove client
+  /** Whether the current task serves a client. */
+  is-serving -> bool:
+    return clients_.any: identical it.task Task.current
   report failure/any:
     client-errors++
     last-client-error = failure
   stop --reason=null -> List:
     stopping = true
     if reason and not failure: failure = reason
-    return links_.copy
+    return clients_.copy
   wait:
-    await: links_.is-empty
+    await: clients_.is-empty
   /** Waits for the $duration, but not longer than until the broker stops. */
   pause duration/Duration:
     try-await --deadline=(Time.monotonic-us + duration.in-us): stopping
@@ -70,6 +74,8 @@ class Broker:
   wire_/Wire
   lifetime_/Completion_ := Completion_
   started_/bool := false
+  /** The task that accepts clients. */
+  acceptor_/Task? := null
   authenticate_/Lambda?
 
   /**
@@ -101,7 +107,10 @@ class Broker:
     task --background:: run_
 
   /**
-  Stops accepting connections and closes all clients.
+  Stops accepting connections, closes all clients, and waits until everything is cleaned up.
+
+  Doesn't throw if the broker has failed; see $wait-closed for that. Doesn't wait if it's called
+    by the broker itself, for example in the lambda that authenticates clients.
 
   Can be called from a canceled task, for example in a finally clause.
   */
@@ -113,6 +122,7 @@ class Broker:
         started_ = true
         failure := catch: state_.close
         lifetime_.complete --failure=(tasks_.failure or failure)
+      if not identical Task.current acceptor_ and not tasks_.is-serving: lifetime_.wait-done
 
   /** Waits for all connection tasks and storage cleanup; throws terminal failure. */
   wait-closed -> none:
@@ -151,11 +161,12 @@ class Broker:
     block.call
 
   stop_ --reason=null:
-    links := tasks_.stop --reason=reason
+    clients := tasks_.stop --reason=reason
     listener_.close
-    links.do: it.close
+    clients.do: it.connection.close
 
   run_:
+    acceptor_ = Task.current
     failure := catch: accept-clients_
     // Nobody catches an exception of this task. It would end the program.
     critical-do:
@@ -185,16 +196,18 @@ class Broker:
       retry-out-of-memory_: tasks_.pause ACCEPT-RETRY-DELAY_
 
   serve-background_ link/Link:
+    client/ServedClient_? := null
     defer: | is-exception _ |
       if is-exception:
         retry-out-of-memory_: link.close
-        // The link might be in there, even if adding it threw.
-        retry-out-of-memory_: tasks_.remove link
-    if not tasks_.add link:
+        // The client might be in there, even if adding it threw.
+        if client: retry-out-of-memory_: tasks_.remove client
+    client = ServedClient_ (PacketConnection_ link wire_ --write-timeout=limits_.write-timeout)
+    if not tasks_.add client:
       link.close
       return
-    client := ServedClient_ (PacketConnection_ link wire_ --write-timeout=limits_.write-timeout)
     task --background::
+      client.task = Task.current
       failure/any := null
       retry-out-of-memory_:
         // If there isn't enough memory to start, then nothing has happened yet.
@@ -208,9 +221,8 @@ class Broker:
     might not be enough memory.
   */
   release_ client/ServedClient_ failure/any -> none:
-    link := client.connection.link
     if client.writer: retry-out-of-memory_: client.writer.cancel
-    retry-out-of-memory_: link.close
+    retry-out-of-memory_: client.connection.close
     if client.attachment:
       detach-failure := retry-out-of-memory_:
         state_.detach client.attachment.session client.attachment.generation Time.monotonic-us
@@ -219,7 +231,7 @@ class Broker:
     if client.writer-failure is StorageError: failure = client.writer-failure
     if failure is StorageError: retry-out-of-memory_: stop_ --reason=failure
     if failure and not tasks_.stopping: retry-out-of-memory_: tasks_.report failure
-    retry-out-of-memory_: tasks_.remove link
+    retry-out-of-memory_: tasks_.remove client
 
   // The following methods are the differences between the versions of the protocol. The
   // broker in 'v5-broker.toit' overrides them.
@@ -357,6 +369,7 @@ class ServedClient_:
   attachment/Attachment_? := null
   /** Whether the client disconnected on its own, and doesn't want its will to be published. */
   is-graceful/bool := false
+  task/Task? := null
   writer/Task? := null
   writer-failure/any := null
   constructor .connection:

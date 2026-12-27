@@ -146,11 +146,14 @@ class Client:
     state_.lifetime.wait
 
   /**
-  Requests shutdown. Use wait-closed to wait for cleanup.
+  Closes the client, and waits until its connection is closed, and all its tasks have ended.
 
   Normal shutdown sends DISCONNECT if online, within the I/O timeout. Force
     aborts the attempt immediately. Accepted but unacknowledged operations fail
     with CLIENT_CLOSED; already completed receipts remain unchanged.
+
+  Doesn't throw if the client has failed; see $wait-closed for that. Doesn't wait if it's called
+    by the client itself, for example in an authenticator or a connector.
 
   Can be called from a canceled task, for example in a finally clause.
   */
@@ -162,8 +165,14 @@ class Client:
       if not started_:
         started_ = true
         state_.finish
-      else if owner_ and (force or not connected-since_):
-        owner_.cancel
+        return
+      if owner_ and (force or not connected-since_): owner_.cancel
+      if identical Task.current owner_ or identical Task.current reader_: return
+      if not force:
+        deadline := Time.monotonic-us + timeout_.in-us
+        if state_.lifetime.wait-done --deadline=deadline: return
+        if owner_: owner_.cancel
+      state_.lifetime.wait-done
 
   /**
   Accepts a publish, blocking only for bounded admission capacity.

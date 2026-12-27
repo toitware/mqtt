@@ -11,7 +11,5 @@ main:
   broker := server.Broker (server.TcpListener (network.tcp-listen 1883))
       --limits=(server.BrokerLimits --connections=4 --payload-bytes=32_768)
   broker.start
-  defer:
-    broker.close
-    broker.wait-closed
+  defer: broker.close
   broker.wait-closed

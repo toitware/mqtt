@@ -8,9 +8,7 @@ main:
   client := mqtt.Client --connector=(mqtt.TcpConnector --host="localhost")
       --options=(mqtt.SessionOptions --client-id="sensor" --clean-session)
   client.start
-  defer:
-    client.close
-    client.wait-closed
+  defer: client.close
   properties := mqtt.Properties
       --is-text
       --content-type="text/plain"
