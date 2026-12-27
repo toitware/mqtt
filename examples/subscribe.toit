@@ -5,13 +5,13 @@
 import mqtt
 
 main:
-  client := mqtt.Client --connector=(mqtt.TcpConnector --host="localhost")
+  client := mqtt.Client --host="localhost"
       --options=(mqtt.SessionOptions --client-id="display" --clean-session)
   client.start
-  try:
-    (client.subscribe "sensor/#").wait
-    while message := client.receive:
-      print "$message.topic: $message.payload.to-string"
-  finally:
-    client.close --force
-    client.wait-closed
+  defer: client.close
+  subscription := client.subscribe "sensor/#"
+  // The broker can send retained messages before it acknowledges the subscription. This task has
+  // to receive them, and must not wait for the acknowledgment.
+  task:: subscription.wait
+  while message := client.receive:
+    print "$message.topic: $message.payload.to-string"
