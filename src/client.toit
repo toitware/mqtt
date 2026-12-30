@@ -235,9 +235,12 @@ class Client:
     are only caught by the catch-all handler.
   */
   unsubscribe-all topics/List -> none:
-    client_.unsubscribe-all topics
+    // Remove the callbacks before sending, which can take long if the client is
+    // reconnecting. If another task subscribes to one of the topics in the
+    // meantime, then its callback must stay.
     topics.do:
       subscription-callbacks_.remove it
+    client_.unsubscribe-all topics
 
   /**
   Closes the client.
