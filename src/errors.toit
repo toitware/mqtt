@@ -49,10 +49,12 @@ Running out of memory is often temporary. For example, a TLS handshake needs a l
 is-memory-error_ failure/any -> bool:
   return failure == "ALLOCATION_FAILED" or failure == "OUT_OF_MEMORY" or failure == "MALLOC_FAILED"
 
-/** How long $retry-out-of-memory_ waits for memory. */
-MAX-MEMORY-WAIT_ ::= Duration --s=5
-/** The number of times that $retry-out-of-memory_ tolerates that it can't even wait. */
-MAX-MEMORY-ATTEMPTS_ ::= 10_000
+/**
+How long $retry-out-of-memory_ waits for memory.
+
+A number, since a global $Duration would only be created when it is first used, without memory.
+*/
+MAX-MEMORY-WAIT-US_ ::= 5_000_000
 
 /**
 Calls the $block, and calls it again if there isn't enough memory.
@@ -65,22 +67,37 @@ Use this for everything that must not be skipped, like closing a connection, or
   interrupted.
 */
 retry-out-of-memory_ [block] -> any:
+  if not Task_.current: reserve-stack-for-handler_ 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0  // Never true.
   end/int? := null
-  attempts := 0
   while true:
     try:
       failure := catch: block.call
       if not is-memory-error_ failure: return failure
       now := Time.monotonic-us
-      if not end: end = now + MAX-MEMORY-WAIT_.in-us
+      if not end: end = now + MAX-MEMORY-WAIT-US_
       if now >= end: return failure
       critical-do --no-respect-deadline: sleep --ms=10
     finally: | is-exception exception |
       // Without memory for a larger stack, even 'catch' throws.
-      if is-exception and is-memory-error_ exception.value and attempts++ < MAX-MEMORY-ATTEMPTS_:
+      now := Time.monotonic-us
+      if is-exception and not end: end = now + MAX-MEMORY-WAIT-US_
+      if is-exception and now < end and is-memory-error_ exception.value:
         // Even 'yield' can fail, because it handles messages first. Without switching to other tasks,
         // they could never release any memory.
         self := Task_.current
         next := self.next-running_
         if not identical self next: task-transfer-to_ next false
         continue
+
+/**
+Reserves stack for code that handles an exception.
+
+If the stack can't grow, because there is no memory, then not even small functions can be called
+  there. The interpreter checks at the start of each function whether there is enough stack for
+  everything that it pushes, which includes the arguments of this call. If not, then the function
+  fails before it has changed anything.
+Must be in a branch that is never taken. The SDK does the same with its `reserve-stack_`.
+*/
+reserve-stack-for-handler_ -> none
+    a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16 a17 a18 a19 a20 a21 a22 a23:
+  unreachable

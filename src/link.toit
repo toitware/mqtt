@@ -14,6 +14,7 @@ import .wire_
 /**
 A single connection's byte stream. A closed link is never reopened.
 
+Reading returns at least one byte, or null at the end of the stream.
 Close is idempotent, does not throw, and unblocks pending reads and writes.
   Writes may be partial but must make progress or throw.
 */
@@ -108,7 +109,11 @@ class TcpListener implements Listener:
       if closed_: return null
       if failure: throw failure
       // The native listener can return null after a readiness race.
-      if socket: return SocketLink socket
+      if socket:
+        // The broker often sends a small packet right after an acknowledgment. If this fails, then
+        // the connection is probably already gone, and the first read notices that.
+        catch: socket.no-delay = true
+        return SocketLink socket
     return null
   close -> none:
     closed_ = true
@@ -121,6 +126,8 @@ class LinkReader_ extends io.Reader:
   constructor .link_:
   read_ -> ByteArray?:
     data := link_.read
+    // Otherwise the caller would ask again and again, without ever waiting.
+    if data and data.is-empty: throw "INVALID_READ"
     last-read = Time.monotonic-us
     return data
 

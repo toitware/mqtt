@@ -6,6 +6,7 @@ import expect show *
 import monitor
 import mqtt.client show *
 import mqtt.session-options show *
+import mqtt.link show Link
 import mqtt.packets show *
 import mqtt.errors show *
 import mqtt.retry show *
@@ -181,10 +182,87 @@ close-before-start:
   client.wait-closed
   expect-null client.receive
 
+/** Fails the write with the given number. */
+class FailingLink implements Link:
+  link/Link
+  remaining/int := ?
+  constructor .link --failing/int: remaining = failing
+  read -> ByteArray?: return link.read
+  write bytes/ByteArray -> int:
+    remaining--
+    if remaining == 0: throw "RESET"
+    return link.write bytes
+  close -> none: link.close
+
+/**
+The broker loses the session, and the connection ends before the client could restore all
+  subscriptions. The broker then has a session, but an incomplete one.
+*/
+interrupted-restore-is-repeated:
+  // Either the first SUBSCRIBE can't be sent, or CONNACK is lost.
+  [true, false].do: | has-connack/bool |
+    peers := List 3: Peer
+    connector := ScriptConnector
+    connector.links.add peers[0].client-link
+    connector.links.add (has-connack ? (FailingLink peers[1].client-link --failing=2) : peers[1].client-link)
+    connector.links.add peers[2].client-link
+    client := new-client connector
+    client.start
+    first := peers[0]
+    first.accept
+    filters := ["events/#", "other/#"]
+    filters.do: | filter/string |
+      receipt := client.subscribe filter
+      sent := first.receive as SubscribePacket
+      first.send (SubAckPacket --packet-id=sent.packet-id --qos=[1])
+      receipt.wait
+    first.close
+    if has-connack:
+      peers[1].accept --no-session-present
+    else:
+      peers[1].receive
+      peers[1].close
+    third := peers[2]
+    third.accept --session-present
+    restored := {}
+    2.repeat:
+      packet := third.receive as SubscribePacket
+      restored.add packet.topics.first.topic
+      third.send (SubAckPacket --packet-id=packet.packet-id --qos=[1])
+    filters.do: expect (restored.contains it)
+    client.close --force
+    client.wait-closed
+
+/** Neither of the two requests may come back when the broker loses the session. */
+rejected-requests-are-forgotten:
+  first := Peer
+  second := Peer
+  connector := ScriptConnector
+  connector.links.add first.client-link
+  connector.links.add second.client-link
+  client := new-client connector
+  client.start
+  first.accept
+  receipts := List 2: client.subscribe "denied"
+  packets := List 2: first.receive
+  packets.do: first.send (SubAckPacket --packet-id=it.packet-id --qos=[0x80])
+  receipts.do: | receipt | expect-not-null (catch: receipt.wait)
+  first.close
+  second.accept --no-session-present
+  client.wait-connected
+  receipt := client.publish "a" "b"
+  sent := second.receive as PublishPacket
+  second.send (PubAckPacket --packet-id=sent.packet-id)
+  receipt.wait
+  client.close --force
+  client.wait-closed
+
 main:
   with-timeout --ms=5_000:
     publish-completes-on-ack
     reconnect-replays-and-restores
+    interrupted-restore-is-repeated
+    rejected-requests-are-forgotten
     close-wakes-producers-and-receivers
     wrong-ack-fails-every-observer
     subscription-rejection-is-local

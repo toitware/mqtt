@@ -56,6 +56,19 @@ class Client:
   connection_/PacketConnection_? := null
   connected-since_/int? := null
   dropped-messages_/int := 0
+  /**
+  Whether the broker has lost the session, and $prepare-session_ hasn't completely handled that yet.
+
+  The next CONNACK then says that there is a session, but that is a new one.
+  */
+  is-session-lost_/bool := false
+  /**
+  Whether the client has sent CONNECT, but doesn't know the answer.
+
+  If the broker lost the session, then this CONNECT has created a new one. In that case the next
+    CONNACK doesn't tell us that the subscriptions are missing.
+  */
+  is-session-uncertain_/bool := false
   logger_/log.Logger
   /**
   The operation that was taken from the queue, but isn't in $pending_ yet.
@@ -396,13 +409,16 @@ class Client:
       if is-exception: report-failure_ connection exception.value
 
     request := connect-packet_
+    was-uncertain := is-session-uncertain_
     ack := handshake_ connection request
+    // If the broker refuses the connection, then it doesn't create a session.
+    if ack.return-code != 0: is-session-uncertain_ = was-uncertain
     keep-alive := accept-connack_ ack
     if request.clean-session and ack.session-present: throw (ProtocolError "unexpected session")
     if state_.stopping: return
 
     connected-since_ = Time.monotonic-us
-    prepare-session_ --had-session=ack.session-present
+    prepare-session_ --had-session=ack.session-present --is-uncertain=was-uncertain
     start-reader_ connection state_.connect
     state_.set-online
     retry-out-of-memory_: logger_.info "connected" --tags={"session-present": ack.session-present}
@@ -427,6 +443,7 @@ class Client:
     failure := catch --unwind=(: it is MqttError):
       with-timeout timeout_:
         prepare-handshake_ request
+        is-session-uncertain_ = true
         connection.write request
         response = connection.read
         while response and response is not ConnAckPacket:
@@ -484,9 +501,11 @@ class Client:
         packet/Packet? := null
         failure := catch: packet = connection.read
         if Task.current.is-canceled: break
-        // The owner waits for this event.
-        retry-out-of-memory_:
-          state_.received (PacketEvent_ generation packet --failure=failure)
+        // The owner waits for this event. Without it, an acknowledgment would be lost.
+        while not Task.current.is-canceled:
+          event-failure := retry-out-of-memory_:
+            state_.received (PacketEvent_ generation packet --failure=failure)
+          if not is-memory-error_ event-failure: break
         if failure or not packet: break
 
   release-connection_:
@@ -587,17 +606,28 @@ class Client:
   forget-subscription_ operation/Operation_ -> none:
     packet := operation.packet as SubscribePacket
     filter := packet.topics.first.topic
-    if not identical packet (subscriptions_.get filter): return
+    if not identical packet (subscriptions_.get filter):
+      // A newer request must not go back to this one if it is rejected, too.
+      pending_.do --values: | newer/Operation_ |
+        if identical newer.replaced packet: newer.replaced = operation.replaced
+      if unsent_ and identical unsent_.replaced packet: unsent_.replaced = operation.replaced
+      return
     if operation.replaced: subscriptions_[filter] = operation.replaced
     else: subscriptions_.remove filter
 
-  /** Collects everything that the broker of a new connection doesn't know yet. */
-  prepare-session_ --had-session/bool -> none:
+  /**
+  Collects everything that the broker of a new connection doesn't know yet.
+
+  If $is-uncertain is true, then the session of the broker might be a new one.
+  Can be repeated for the next connection, if it runs out of memory.
+  */
+  prepare-session_ --had-session/bool --is-uncertain/bool -> none:
+    if not had-session: is-session-lost_ = true
     in-flight_ = 0
     resend_.clear
     changing := {}
     pending_.do --values: | operation/Operation_ |
-      if not had-session:
+      if is-session-lost_:
         if operation.packet is PubRelPacket: operation.packet = operation.replaced
         // The new session has no earlier subscriptions either.
         operation.replaced = null
@@ -607,12 +637,18 @@ class Client:
       if packet is UnsubscribePacket: changing.add (packet as UnsubscribePacket).topics.first
       if packet is PublishPacket: (packet as PublishPacket).duplicate = true
       resend_.add operation
-    if had-session: return
-    state_.forget-unreleased
-    subscriptions_.do: | filter/string subscription/SubscribePacket |
-      if changing.contains filter: continue.do
-      packet := SubscribePacket subscription.topics --packet-id=1 --properties=subscription.properties
-      resend_.add (Operation_ packet 0 --internal)
+    if is-session-lost_: state_.forget-unreleased
+    if is-session-lost_ or is-uncertain:
+      // Subscribing again is harmless if the broker still has the subscription.
+      subscriptions_.do: | filter/string subscription/SubscribePacket |
+        if changing.contains filter: continue.do
+        packet := SubscribePacket subscription.topics --packet-id=1 --properties=subscription.properties
+        operation := Operation_ packet 0 --internal
+        // Already now, so that it isn't lost if this connection ends before it is sent.
+        register_ operation
+        resend_.add operation
+    is-session-lost_ = false
+    is-session-uncertain_ = false
 
   /** Handles a $packet of the broker. Returns whether it wrote an answer. */
   handle-packet_ packet/Packet connection/PacketConnection_ keepalive/KeepAlive_ -> bool:

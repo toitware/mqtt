@@ -5,8 +5,10 @@
 import expect show *
 import mqtt
 import mqtt.link show *
+import mqtt.packets show *
 import mqtt.v5 as v5
 import mqtt.v5-broker as server
+import mqtt.wire_ show Wire
 import net
 import net.tcp
 import net.udp
@@ -74,9 +76,47 @@ clients-with-a-host:
     defer: client.close
     (client.publish "a" "b").wait
 
+/** A client that replaces its own connection hasn't failed. */
+takeover-is-not-a-failure:
+  network := net.open
+  defer: network.close
+  socket := network.tcp-listen 0
+  broker := server.Broker (TcpListener socket)
+  broker.start
+  defer: broker.close
+  links := List 2:
+    link := (TcpConnector --host="localhost" --port=socket.local-address.port).open
+    connection := PacketConnection_ link Wire --write-timeout=(Duration --s=1)
+    connection.write
+        ConnectPacket "same"
+            --clean-session
+            --username=null
+            --password=null
+            --keep-alive=(Duration --s=60)
+            --last-will=null
+    expect-equals 0 (connection.read as ConnAckPacket).return-code
+    connection
+  // The broker closes the first connection.
+  catch: while links[0].read: null
+  sleep --ms=20
+  expect-equals 0 broker.stats["client-errors"]
+  links.do: it.close
+
+class EmptyLink implements Link:
+  read -> ByteArray?: return #[]
+  write bytes/ByteArray -> int: return bytes.size
+  close -> none:
+
+/** Without a check, the client would never let any other task run. */
+empty-read-is-an-error:
+  connection := PacketConnection_ EmptyLink Wire --write-timeout=(Duration --s=1)
+  expect-equals "READ_FAILED: INVALID_READ" "$(catch: connection.read)"
+
 main:
   with-timeout --ms=5_000:
     network-is-closed-after-timeout
     network-is-closed-after-cancelation
+    takeover-is-not-a-failure
+    empty-read-is-an-error
     default-ports
     clients-with-a-host

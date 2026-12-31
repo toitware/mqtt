@@ -23,6 +23,12 @@ class BrokerLimits:
   */
   connections/int
   sessions/int
+  /**
+  The number of subscriptions of all sessions.
+
+  Independently of that, a single packet can have at most 64 filters. The broker closes the
+    connection if there are more.
+  */
   subscriptions/int
   filter-bytes/int
   queued-per-session/int

@@ -144,12 +144,15 @@ class Properties:
     if expiry: values_[MESSAGE-EXPIRY] = to-seconds expiry
     if content-type: values_[CONTENT-TYPE] = content-type
     if response-topic: values_[RESPONSE-TOPIC] = response-topic
-    if correlation-data: values_[CORRELATION-DATA] = correlation-data
+    if correlation-data: values_[CORRELATION-DATA] = correlation-data.copy
     if not user-properties.is-empty: values_[USER-PROPERTY] = user-properties.copy
 
-  /** Constructs properties with the given values. Values that are null are ignored. */
+  /** Constructs properties with copies of the given values. Values that are null are ignored. */
   constructor.from-map values/Map:
-    values.do: | id/int value | if value != null: values_[id] = value
+    values.do: | id/int value |
+      // The caller might reuse a buffer while the packet still waits.
+      if value is ByteArray or value is List: value = value.copy
+      if value != null: values_[id] = value
 
   /**
   Decodes and validates the properties of a packet of the given $kind, or of the $WILL.

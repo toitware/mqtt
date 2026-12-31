@@ -8,6 +8,7 @@ import mqtt
 import mqtt.broker show Broker
 import mqtt.link show Link
 import mqtt.packets show *
+import mqtt.payload-store show MemoryPayloadStore
 import .support.peer
 
 /** Collects the lines of the log. */
@@ -110,9 +111,63 @@ close-while-logging:
   client.wait-closed
   expect-equals 1 connector.attempts
 
+class BrokenStore extends MemoryPayloadStore:
+  put key/int bytes/ByteArray -> none: throw "DISK_FULL"
+
+/** Closes the broker when it reports its failure. */
+class ClosingTarget implements logging.Target:
+  broker/Broker? := null
+  is-closed/bool := false
+  log level/int message/string names/List? keys/List? values/List? -> none:
+    if message != "broker failed": return
+    broker.close
+    is-closed = true
+
+close-while-the-broker-fails:
+  target := ClosingTarget
+  listener := MemoryListener
+  broker := Broker listener --store=BrokenStore --logger=(logging.Logger logging.DEBUG-LEVEL target)
+  target.broker = broker
+  broker.start
+  client := mqtt.Client --connector=(ListenerConnector listener)
+      --options=(mqtt.SessionOptions --client-id="x")
+  client.start
+  client.publish "a" "b" --retain
+  with-timeout --ms=1_000:
+    catch: broker.wait-closed
+    while not target.is-closed: sleep --ms=1
+  client.close --force
+
+/** Closes the client when the connection ends. */
+class ClosingLink implements Link:
+  link/Link
+  on-end/Lambda
+  constructor .link .on-end:
+  read -> ByteArray?:
+    result := link.read
+    if not result: on-end.call
+    return result
+  write bytes/ByteArray -> int: return link.write bytes
+  close -> none: link.close
+
+close-by-the-reader:
+  peer := Peer
+  client/mqtt.Client? := null
+  connector := ScriptConnector
+  connector.links.add (ClosingLink peer.client-link (:: client.close))
+  client = mqtt.Client --connector=connector
+      --options=(mqtt.SessionOptions --client-id="x" --clean-session)
+  client.start
+  peer.accept
+  client.wait-connected
+  peer.close
+  with-timeout --ms=1_000: client.wait-closed
+
 main:
   with-timeout --ms=5_000:
     client-and-broker
     clients-can-not-forge-lines
     broken-log
     close-while-logging
+    close-while-the-broker-fails
+    close-by-the-reader

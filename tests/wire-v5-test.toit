@@ -185,6 +185,12 @@ test-properties:
   secret := Properties.from-map {Properties.AUTHENTICATION-DATA: #[0xaa], Properties.AUTHENTICATION-METHOD: "x"}
   expect-equals "{$Properties.AUTHENTICATION-METHOD: x}" secret.stringify
 
+  // The application can use its buffer for the next message.
+  buffer := #[1]
+  copied := Properties --correlation-data=buffer
+  buffer[0] = 2
+  expect-equals #[1] copied.correlation-data
+
   expect-not-null (catch: Properties --expiry=(Duration --ms=1_500))
   expect-not-null (catch: Properties --expiry=(Duration --s=-1))
 

@@ -14,7 +14,8 @@ import .topics
 /**
 A bounded MQTT 3.1.1 codec.
 
-Decoding consumes the entire frame before returning, including publish payloads.
+Decoding consumes the entire frame before returning, including publish payloads. If it throws, then
+  the connection can't be used anymore.
   The limit applies to the entire encoded packet and is checked before allocating
   its body. Transport errors propagate unchanged; malformed bodies are protocol errors.
 

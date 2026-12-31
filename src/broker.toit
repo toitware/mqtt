@@ -231,9 +231,17 @@ class Broker:
     might not be enough memory.
   */
   release_ client/ServedClient_ failure/any -> none:
+    // The following code can cause another one.
+    writer-failure := client.writer-failure
     if client.writer: retry-out-of-memory_: client.writer.cancel
     retry-out-of-memory_: client.connection.close
     if client.attachment:
+      if client.attachment.session.generation != client.attachment.generation:
+        // The client has a newer connection. That isn't a failure.
+        failure = null
+      else if failure and writer-failure:
+        // The writer closed the connection, and the reader only noticed that.
+        failure = writer-failure
       detach-failure := retry-out-of-memory_:
         state_.detach client.attachment.session client.attachment.generation Time.monotonic-us
             --graceful=(client.is-graceful or tasks_.stopping)
