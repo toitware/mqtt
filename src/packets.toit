@@ -62,6 +62,14 @@ abstract class Packet:
     // override this method and make sure the whole payload has been
     // drained when we're done processing a packet.
 
+  /**
+  Whether reading the payload from the connection failed.
+
+  After such a failure the connection can't be used anymore.
+  */
+  has-read-failed_ -> bool:
+    return false
+
   serialize -> ByteArray:
     buffer := io.Buffer
     buffer.write-byte type << 4 | flags
@@ -262,6 +270,9 @@ class PublishPacket extends Packet:
     reader_.drain_
     reader_ = null
 
+  has-read-failed_ -> bool:
+    return reader_ != null and reader_.has-failed_
+
   variable-header -> ByteArray:
     buffer := io.Buffer
     Packet.encode-string buffer topic
@@ -318,6 +329,8 @@ class PublishPacketReader_ extends io.Reader implements old-reader.SizedReader:
   reader_ /io.Reader
   content-size /int
   remaining_ /int? := null
+  // Whether an exception interrupted reading from the connection.
+  has-failed_ /bool := false
 
   constructor .reader_ .content-size:
 
@@ -329,9 +342,12 @@ class PublishPacketReader_ extends io.Reader implements old-reader.SizedReader:
     remaining := remaining_
     assert: remaining != null  // Should have called $stream_ already.
     if remaining == 0: return null
-    bytes := reader_.read --max-size=remaining
-    if bytes: remaining_ = remaining - bytes.size
-    return bytes
+    return track-failure_:
+      bytes := reader_.read --max-size=remaining
+      // The connection was closed in the middle of the payload.
+      if not bytes: throw io.Reader.UNEXPECTED-END-OF-READER
+      remaining_ = remaining - bytes.size
+      bytes
 
   stream_ -> io.Reader:
     if remaining_ == null: remaining_ = content-size
@@ -340,16 +356,25 @@ class PublishPacketReader_ extends io.Reader implements old-reader.SizedReader:
   drain_ -> none:
     remaining := remaining_
     if remaining == 0: return
-    reader_.skip (remaining or content-size)
+    track-failure_: reader_.skip (remaining or content-size)
     remaining_ = 0
 
   read-payload_ -> ByteArray?:
     // If we already started streaming from the underlying reader,
     // we cannot produce a payload.
     if remaining_ != null: return null
-    payload := reader_.read-bytes content-size
+    payload := track-failure_: reader_.read-bytes content-size
     remaining_ = 0
     return payload
+
+  track-failure_ [block]:
+    succeeded := false
+    try:
+      result := block.call
+      succeeded = true
+      return result
+    finally:
+      if not succeeded: has-failed_ = true
 
 class PubAckPacket extends Packet implements AckPacket:
   static TYPE ::= 4
