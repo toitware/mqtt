@@ -4,7 +4,7 @@
 
 import expect show *
 import io
-import mqtt.wire show *
+import mqtt.wire_ show *
 import mqtt.packets show *
 import mqtt.errors show *
 import mqtt.topics show *
@@ -24,9 +24,16 @@ main:
   wire := Wire
   packet := PublishPacket "room/temp" #[1, 2, 3] --qos=1 --retain=false --packet-id=42
   encoded := wire.encode packet
-  received := wire.read (Fragments encoded)
+  received := (wire.read (Fragments encoded)) as PublishPacket
   expect-equals #[1, 2, 3] received.payload
   expect-null (wire.read (io.Reader #[]))
+
+  // The payload has its own memory. A view on the data of the reader would keep the whole
+  // network packet alive.
+  chunk := encoded + encoded
+  received = (wire.read (io.Reader chunk)) as PublishPacket
+  chunk.fill 0
+  expect-equals #[1, 2, 3] received.payload
 
   // Invalid framing, flags, IDs, and unsupported QoS must fail at the boundary.
   [
@@ -50,6 +57,24 @@ main:
   // The size limit is enforced without waiting for an oversized body.
   failure := catch: (Wire --max-packet-size=8).read (io.Reader #[0x30, 127])
   expect failure is CapacityError
+
+  // Unless that's not wanted, only the beginning of a large message is interpreted.
+  skipping := Wire --max-packet-size=8 --skips-large-messages
+  3.repeat: | qos/int |
+    large := (Wire).encode (PublishPacket "topic" (ByteArray 1000) --qos=qos --retain=false --packet-id=(qos > 0 ? 7 : null))
+    reader := Fragments large + ((Wire).encode PingRespPacket)
+    skipped := (skipping.read reader) as SkippedMessagePacket
+    expect-equals qos skipped.qos
+    expect-equals (qos > 0 ? 7 : null) skipped.packet-id
+    expect (skipping.read reader) is PingRespPacket
+    expect-not-null (catch: skipping.read (Fragments large[..900]))
+  [
+    #[0x36, 7, 0, 1, 'x', 0, 1, 0, 0],
+    #[0x32, 7, 0, 1, 'x', 0, 0, 0, 0],
+    #[0x32, 7, 0, 4, 'x', 0, 0, 0, 0],
+  ].do: | bytes/ByteArray |
+    expect (catch: skipping.read (io.Reader bytes)) is ProtocolError
+  expect (catch: skipping.read (io.Reader #[0x90, 127])) is CapacityError
 
   // Truncation is never mistaken for a complete, acknowledged message.
   encoded.size.repeat: | length |
@@ -83,3 +108,68 @@ main:
   expect (matches "\$SYS/#" "\$SYS/status")
   ["", "a+", "a/#/b", "a/b#"].do:
     expect-not-null (catch: validate-filter it)
+
+  // Packets that can't be represented are rejected before they are sent.
+  large := Wire --max-packet-size=200_000
+  [
+    ConnectPacket "client" --clean-session --username="user" --password=("x" * 0x10000)
+        --keep-alive=Duration.ZERO
+        --last-will=null,
+    ConnectPacket "client" --clean-session --username=null --password=null
+        --keep-alive=Duration.ZERO
+        --last-will=(LastWill "status" (ByteArray 0x10000) --qos=0),
+    ConnectPacket "client" --clean-session --username=null --password="secret"
+        --keep-alive=Duration.ZERO
+        --last-will=null,
+    PublishPacket "a/+" #[] --qos=0 --retain=false --packet-id=null,
+    PublishPacket "a" #[] --qos=1 --retain=false --packet-id=0,
+    PublishPacket "a" #[] --qos=0 --retain=false --packet-id=1,
+    SubscribePacket [TopicQos "a#"] --packet-id=1,
+    UnsubscribePacket [] --packet-id=1,
+  ].do: | packet/Packet |
+    encode-failure := catch: large.encode packet
+    expect encode-failure is ProtocolError
+
+  // A password is binary data, but usually a string.
+  ["secret", #[0xff, 0xfe]].do: | password |
+    connect := ConnectPacket "client" --clean-session --username="user" --password=password
+        --keep-alive=Duration.ZERO
+        --last-will=null
+    expect-equals password ((wire.read (Fragments (wire.encode connect))) as ConnectPacket).password
+
+  // Compare the matcher with a simple one, for all short filters and topics.
+  filters := (all-strings ["a", "b", "/", "+", "#", "\$"] 3).filter: | filter/string |
+    (catch: validate-filter filter) == null
+  topics := all-strings ["a", "b", "/", "\$"] 4
+  // Checks the validation with a simple one as well.
+  (all-strings ["a", "/", "+", "#"] 4).do: | filter/string |
+    levels := filter.split "/"
+    is-valid := levels.every: it == "+" or it == "#" or not (it.contains "+" or it.contains "#")
+    if (levels.index-of "#") != -1 and (levels.index-of "#") != levels.size - 1: is-valid = false
+    if is-valid != ((catch: validate-filter filter) == null): throw "wrong validation: '$filter'"
+  filters.do: | filter/string |
+    topics.do: | topic/string |
+      if (matches-levels filter topic) != (matches filter topic):
+        throw "wrong match: '$filter' '$topic'"
+
+// All non-empty strings with up to $max-size of the given $parts.
+all-strings parts/List max-size/int -> List:
+  result := []
+  current := [""]
+  max-size.repeat:
+    next := []
+    current.do: | prefix/string | parts.do: next.add "$prefix$it"
+    result.add-all next
+    current = next
+  return result
+
+matches-levels filter/string topic/string -> bool:
+  if topic.starts-with "\$" and not filter.starts-with "\$": return false
+  filters := filter.split "/"
+  levels := topic.split "/"
+  filters.size.repeat: | index |
+    level := filters[index]
+    if level == "#": return true
+    if index >= levels.size: return false
+    if level != "+" and level != levels[index]: return false
+  return filters.size == levels.size
