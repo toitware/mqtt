@@ -243,6 +243,24 @@ test-topic-aliases:
   long := #[0x30, 27, 0, 21] + (ByteArray 21: 'a') + #[3, 0x23, 0, 1]
   expect (catch: receiver.read (io.Reader long)) is CapacityError
 
+test-invalid-properties:
+  [
+    {0x7f: 1},
+    {Properties.CONTENT-TYPE: 5},
+    {Properties.CORRELATION-DATA: "text"},
+    {Properties.MESSAGE-EXPIRY: "1"},
+    {Properties.SUBSCRIPTION-ID: ["1"]},
+    {Properties.USER-PROPERTY: ["a"]},
+    {Properties.USER-PROPERTY: UserProperty "a" "b"},
+  ].do: | values/Map |
+    expect-throw "INVALID_ARGUMENT": Properties.from-map values
+  expect-null (Properties.from-map {Properties.CONTENT-TYPE: null})[Properties.CONTENT-TYPE]
+
+test-printable-reasons:
+  ["a\nb", "a\u{85}b", "a\u{9b}b", "a\u{2028}b", "a\x7fb"].do:
+    expect-equals "K: reason 0x80 (not printable)" "$(ReasonError "K" 0x80 --message=it)"
+  expect-equals "K: reason 0x80 (für dich)" "$(ReasonError "K" 0x80 --message="für dich")"
+
 test-text-and-counts:
   // The payload can contain anything, but strings can't.
   expect-equals #[0] ((decode #[0x30, 5, 0, 1, 'a', 0, 0]) as PublishPacket).payload
@@ -263,3 +281,5 @@ main:
   test-limits
   test-topic-aliases
   test-text-and-counts
+  test-invalid-properties
+  test-printable-reasons

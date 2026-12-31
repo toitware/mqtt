@@ -288,7 +288,7 @@ class Client:
   While the client isn't reading, it doesn't see acknowledgments that the broker sent after
     the unread messages. It is fine to call $publish, $subscribe, or $unsubscribe between
     two calls to this method, but the task that receives must not wait for a receipt, unless
-    it is the one of a QoS 0 publish. With a full inbox, the acknowledgment might be behind
+    it is the one of a QoS 0 publish, and no publish with a higher QoS is pending. With a full inbox, the acknowledgment might be behind
     a message that only this task can take. For the same reason these methods can block when
     too many operations are pending. Wait in a different task, or keep the receipt and check
     it later.
@@ -559,7 +559,8 @@ class Client:
           throw write-failure
         return
       if packet is SubscribePacket and not operation.registered: remember-subscription_ operation
-      if packet is UnsubscribePacket:
+      // Only the first time. After a reconnect, there might already be a newer subscription.
+      if packet is UnsubscribePacket and not operation.registered:
         filter := (packet as UnsubscribePacket).topics.first
         if subscriptions_.contains filter: operation.replaced = subscriptions_[filter]
         subscriptions_.remove filter

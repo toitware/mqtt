@@ -32,7 +32,13 @@ class BrokerLimits:
   subscriptions/int
   filter-bytes/int
   queued-per-session/int
-  /** The number of messages with QoS 2 for which a client hasn't completed the handshake. */
+  /**
+  The number of messages with QoS 2 for which a client hasn't completed the handshake.
+
+  Clients that use MQTT 5 learn this limit. All others lose their connection if they exceed it. So
+    it must be at least as large as the number of messages that such a client has in flight, for
+    example the `max-pending` of its session options.
+  */
   unreleased-per-session/int
   deliveries/int
   retained/int
@@ -93,6 +99,9 @@ class StoredMessage_:
   key/int? := null
 
   constructor .topic .qos --.retain --.properties-size --.payload-size --.expiry-us:
+
+  /** The number of bytes in the store. */
+  size -> int: return properties-size + payload-size
 
   is-expired now/int -> bool: return expires-at != null and now >= expires-at
 
@@ -378,7 +387,9 @@ monitor BrokerState_:
     if keep and not old and retained_.size >= limits_.retained: throw (CapacityError "retained topics")
     // Now that nothing else can reject the message, it may replace others.
     may-drop := message.qos > 0 or message.retain
-    bytes := content and (keep or not recipients.is-empty) ? content.size : 0
+    // The old retained message goes away at the end. For a moment the store has both.
+    replaced := old and (pool_.references old.key) == 1 ? old.size : 0
+    bytes := content and (keep or not recipients.is-empty) ? content.size - replaced : 0
     if not make-room_ recipients.size --bytes=bytes --drop=may-drop now:
       if may-drop: throw (CapacityError "stored payload bytes")
       dropped-messages += recipients.size
@@ -386,7 +397,7 @@ monitor BrokerState_:
     // All recipients have room. From here on, only the memory can run out.
     if keep or not recipients.is-empty:
       // This function has its own reference, which it releases at the end.
-      if content: message.key = pool_.add content 1
+      if content: message.key = pool_.add content 1 --replaced=replaced
       else: pool_.retain message.key
       defer: pool_.release message.key
       recipients.do: | entry/List |
@@ -604,7 +615,7 @@ monitor BrokerState_:
           message := delivery.message
           references := (dropped.get message.key --if-absent=: 0) + 1
           dropped[message.key] = references
-          if references == (pool_.references message.key): bytes -= message.payload-size
+          if references == (pool_.references message.key): bytes -= message.size
         if count <= 0 and bytes <= 0: return true
     return false
 

@@ -94,7 +94,7 @@ class ReasonError extends MqttError:
   stringify -> string:
     result := "$kind: reason 0x$(%02x code)"
     // The peer must not be able to forge lines of the log.
-    if message and (message.to-byte-array.any: it < ' ' or it == 0x7f): result += " (not printable)"
-    else if message: result += " ($message)"
+    text := printable_ message
+    if text: result += text == message ? " ($text)" : " $text"
     if cause: result += ": $cause"
     return result

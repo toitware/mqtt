@@ -126,7 +126,8 @@ class Properties:
 
   If $is-text is true, then the payload is UTF-8 text.
   The $expiry is the time that the message is still useful for. It has whole seconds. The
-    broker drops the message if it can't deliver it in time. The time starts when the broker gets
+    broker drops the message if it can't deliver it in time. With an expiry of zero, most
+    brokers don't deliver it at all. The time starts when the broker gets
     the message, and doesn't include the time that the client had to wait for a connection.
   The $content-type describes the payload, usually with a MIME type.
   The receiver of a request should send the answer to the $response-topic, together with the
@@ -147,12 +148,18 @@ class Properties:
     if correlation-data: values_[CORRELATION-DATA] = correlation-data.copy
     if not user-properties.is-empty: values_[USER-PROPERTY] = user-properties.copy
 
-  /** Constructs properties with copies of the given values. Values that are null are ignored. */
+  /**
+  Constructs properties with copies of the given values. Values that are null are ignored.
+
+  The keys are constants of this class. The user properties are a list of $UserProperty objects.
+  */
   constructor.from-map values/Map:
     values.do: | id/int value |
       // The caller might reuse a buffer while the packet still waits.
       if value is ByteArray or value is List: value = value.copy
-      if value != null: values_[id] = value
+      if value != null:
+        check-type_ id value
+        values_[id] = value
 
   /**
   Decodes and validates the properties of a packet of the given $kind, or of the $WILL.
@@ -274,6 +281,18 @@ class Properties:
     if representation == STRING_: return body.text
     if representation == BINARY_: return body.data
     return UserProperty body.text body.text
+
+  /** Throws if the $value has the wrong type for the property. For values of the application. */
+  static check-type_ id/int value -> none:
+    specification := SPECIFICATION_.get id --if-absent=: throw "INVALID_ARGUMENT"
+    representation := specification[0]
+    is-valid := false
+    if representation == PAIR_: is-valid = value is List and value.every: it is UserProperty
+    else if representation == STRING_: is-valid = value is string
+    else if representation == BINARY_: is-valid = value is ByteArray
+    else if id == SUBSCRIPTION-ID and value is List: is-valid = value.every: it is int
+    else: is-valid = value is int
+    if not is-valid: throw "INVALID_ARGUMENT"
 
   static check-value_ id/int value -> none:
     representation := SPECIFICATION_[id][0]

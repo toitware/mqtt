@@ -257,11 +257,40 @@ rejected-requests-are-forgotten:
   client.close --force
   client.wait-closed
 
+/** An UNSUBSCRIBE that is sent again must not remove the subscription that came after it. */
+subscribing-again-survives-reconnects:
+  peers := List 3: Peer
+  connector := ScriptConnector
+  peers.do: connector.links.add it.client-link
+  client := Client --connector=connector
+      --retry=(RetryPolicy --initial-delay=Duration.ZERO)
+      --options=(SessionOptions --client-id="c" --keep-alive=Duration.ZERO)
+  client.start
+  peers[0].accept
+  receipts := [client.subscribe "a"]
+  peers[0].send (SubAckPacket --packet-id=peers[0].receive.packet-id --qos=[1])
+  receipts[0].wait
+  receipts = [client.unsubscribe "a", client.subscribe "a"]
+  2.repeat: peers[0].receive
+  peers[0].close
+
+  peers[1].accept --session-present
+  peers[1].send (UnsubAckPacket --packet-id=(peers[1].receive as UnsubscribePacket).packet-id)
+  peers[1].send (SubAckPacket --packet-id=(peers[1].receive as SubscribePacket).packet-id --qos=[1])
+  receipts.do: it.wait
+  peers[1].close
+
+  peers[2].accept
+  restored := with-timeout --ms=2_000: peers[2].receive as SubscribePacket
+  expect-equals "a" restored.topics.first.topic
+  client.close --force
+
 main:
   with-timeout --ms=5_000:
     publish-completes-on-ack
     reconnect-replays-and-restores
     interrupted-restore-is-repeated
+    subscribing-again-survives-reconnects
     rejected-requests-are-forgotten
     close-wakes-producers-and-receivers
     wrong-ack-fails-every-observer

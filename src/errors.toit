@@ -104,3 +104,15 @@ Must be in a branch that is never taken. The SDK does the same with its `reserve
 reserve-stack-for-handler_ -> any
     a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16 a17 a18 a19 a20 a21 a22 a23:
   unreachable
+
+/**
+Returns the $text, unless it contains characters that could forge or hide lines of a log.
+
+These are the control characters, and the line and paragraph separators of Unicode. For everything
+  in the log that comes from the peer.
+*/
+printable_ text/string? -> string?:
+  if not text: return null
+  text.do --runes: | rune/int |
+    if rune < ' ' or 0x7f <= rune <= 0x9f or rune == 0x2028 or rune == 0x2029: return "(not printable)"
+  return text

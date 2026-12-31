@@ -366,12 +366,27 @@ closing-while-a-client-connects:
   broker.close
   expect peer.client-link.outgoing.closed
 
+// The new message only needs the room of the old one.
+retained-messages-can-be-replaced:
+  broker := Broker MemoryListener --limits=(BrokerLimits --payload-bytes=10)
+  broker.start
+  [6, 10, 1, 10].do: | size/int |
+    broker.publish "state" (ByteArray size) --retain
+    expect-equals size broker.stats["payload-bytes"]
+  expect (catch: broker.publish "other" #[1] --retain) is CapacityError
+  expect (catch: broker.publish "state" (ByteArray 11) --retain) is CapacityError
+  expect-equals 10 broker.stats["payload-bytes"]
+  broker.publish "state" #[] --retain
+  expect-equals 0 broker.stats["payload-bytes"]
+  broker.close
+
 main:
   with-timeout --ms=5_000:
     bounded-offline-delivery
     only-working-subscribers-stop-publishers
     idle-subscriber-stops-publishers
     offline-messages-make-room
+    retained-messages-can-be-replaced
     closing-while-a-client-connects
     rejected-messages-do-not-drop-others
     retained-filter-and-reference-counts

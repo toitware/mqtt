@@ -43,11 +43,12 @@ class PayloadPool_:
   next_/int := 1
   constructor .store_ .limit_:
 
-  check size/int:
-    if bytes + size > limit_: throw (CapacityError "stored payload bytes")
+  check size/int --replaced/int=0:
+    if bytes + size - replaced > limit_: throw (CapacityError "stored payload bytes")
 
-  add payload/ByteArray references/int -> int:
-    check payload.size
+  /** If the caller is about to release another payload, then $replaced is the size of that one. */
+  add payload/ByteArray references/int --replaced/int=0 -> int:
+    check payload.size --replaced=replaced
     key := next_++
     // First, so that the store doesn't have a payload without an entry.
     entries_[key] = [payload.size, references]

@@ -849,6 +849,23 @@ interrupted-connect-does-not-keep-the-session:
   state.expire 101_000_000
   expect-equals 0 state.stats["sessions"]
 
+// The properties of messages need room in the store, too.
+dropping-messages-with-properties:
+  listener := MemoryListener
+  broker := Broker listener --limits=(BrokerLimits --payload-bytes=100)
+  broker.start
+  offline := connect listener "offline" --properties={Properties.SESSION-EXPIRY: 100}
+  subscribe offline (TopicQos "q")
+  offline.send DisconnectPacket
+  expect-null offline.receive
+  broker.publish "q" #[1] --properties=(Properties --content-type=("x" * 60))
+  online := connect listener "online" --clean
+  subscribe online (TopicQos "big")
+  broker.publish "big" (ByteArray 50)
+  expect-equals 50 (online.receive as PublishPacket).payload.size
+  expect-equals 1 broker.stats["dropped-messages"]
+  broker.close
+
 main:
   with-timeout --ms=50_000:
     connack-has-the-limits
@@ -858,6 +875,7 @@ main:
     properties-use-the-payload-budget
     subscription-options
     receive-maximum-limits-deliveries
+    dropping-messages-with-properties
     large-messages-are-skipped
     messages-expire
     sessions-expire
