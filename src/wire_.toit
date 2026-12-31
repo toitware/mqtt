@@ -343,6 +343,7 @@ class Wire:
       p := packet as SubscribePacket
       validate-id_ p.packet-id
       if p.topics.is-empty: throw "empty subscription"
+      if p.topics.size > MAX-TOPICS: throw "too many topics"
       p.topics.do:
         validate-filter it.topic
         validate-qos_ it.max-qos
@@ -351,6 +352,7 @@ class Wire:
       p := packet as UnsubscribePacket
       validate-id_ p.packet-id
       if p.topics.is-empty: throw "empty unsubscription"
+      if p.topics.size > MAX-TOPICS: throw "too many topics"
       p.topics.do: validate-filter it
     else if packet is AckPacket or packet is PubRelPacket:
       validate-id_ packet.packet-id

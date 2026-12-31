@@ -562,7 +562,8 @@ class Client:
         subscriptions_.remove filter
       if not operation.registered: register_ operation
       connection.write packet
-      if packet is PublishPacket:
+      if packet is PublishPacket or packet is PubRelPacket:
+        // The broker counts a message with QoS 2 until it has sent PUBCOMP.
         operation.in-flight = true
         in-flight_++
     if failure:

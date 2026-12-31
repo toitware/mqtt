@@ -3,6 +3,7 @@
 // be found in the tests/LICENSE file.
 
 import expect show *
+import monitor show Latch
 import mqtt
 import mqtt.link show *
 import mqtt.packets show *
@@ -112,9 +113,35 @@ empty-read-is-an-error:
   connection := PacketConnection_ EmptyLink Wire --write-timeout=(Duration --s=1)
   expect-equals "READ_FAILED: INVALID_READ" "$(catch: connection.read)"
 
+/** Closes the client from one of its own tasks, after the application has done that. */
+class ClosingConnector implements Connector:
+  client/mqtt.Client? := null
+  is-opening/Latch ::= Latch
+  failure/any := "NOT_CALLED"
+  open -> Link:
+    is-opening.set true
+    try:
+      sleep --ms=10_000
+    finally:
+      // The task was canceled.
+      critical-do: failure = catch: client.close
+    unreachable
+
+close-again-from-the-connector:
+  connector := ClosingConnector
+  client := mqtt.Client --connector=connector --options=(mqtt.SessionOptions --client-id="c")
+  connector.client = client
+  client.start
+  connector.is-opening.get
+  client.close
+  while connector.failure == "NOT_CALLED": sleep --ms=1
+  expect-null connector.failure
+  expect-equals "closed" client.connection-state
+
 main:
   with-timeout --ms=5_000:
     network-is-closed-after-timeout
+    close-again-from-the-connector
     network-is-closed-after-cancelation
     takeover-is-not-a-failure
     empty-read-is-an-error

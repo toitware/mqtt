@@ -24,7 +24,7 @@ class BrokerLimits:
   connections/int
   sessions/int
   /**
-  The number of subscriptions of all sessions.
+  The number of subscriptions of each session.
 
   Independently of that, a single packet can have at most 64 filters. The broker closes the
     connection if there are more.
@@ -547,11 +547,14 @@ monitor BrokerState_:
   /**
   Whether nobody knows when the client of the $session will take its messages.
 
-  It is either offline, or hasn't acknowledged anything for some time. A publisher can't wait
-    for such a client. Otherwise one client could stop all others.
+  It is either offline, or has deliveries but hasn't acknowledged anything for some time. A
+    publisher can't wait for such a client. Otherwise one client could stop all others.
   */
   is-blocked_ session/BrokerSession_ now/int -> bool:
-    return not session.connection or now - session.progress-at >= limits_.write-timeout.in-us
+    if not session.connection: return true
+    // A client without deliveries has nothing to acknowledge.
+    if session.deliveries.is-empty: return false
+    return now - session.progress-at >= limits_.write-timeout.in-us
 
   /**
   Makes room for $count more messages in queues, and $bytes more in the store.

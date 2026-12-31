@@ -484,11 +484,38 @@ invalid-shared-filter-only-fails-the-caller:
     expect-equals "INVALID_ARGUMENT" (catch: scenario.client.subscribe filter)
   expect-equals "online" scenario.client.connection-state
 
+/** A message with QoS 2 counts until PUBCOMP, also if only PUBREL is sent again. */
+released-messages-count-after-reconnecting:
+  scenario := Scenario --connections=2
+  defer: scenario.close
+  peer := scenario.peer
+  properties := Properties.from-map {Properties.RECEIVE-MAXIMUM: 2}
+  peer.accept --properties=properties
+  receipts := List 4: scenario.client.publish "a" #[it] --qos=2
+  ids := List 2: peer.receive.packet-id
+  ids.do: peer.send (PubRecPacket --packet-id=it)
+  ids.do: expect peer.receive is PubRelPacket
+
+  peer.close
+  replacement/Peer := scenario.peers[1]
+  replacement.accept --session-present --properties=properties
+  ids.do:
+    release := replacement.receive
+    expect release is PubRelPacket
+    expect-equals it release.packet-id
+  // The client is still handling packets, but doesn't send another message.
+  replacement.send (PublishPacket "b" #[] --qos=1 --retain=false --packet-id=9)
+  expect replacement.receive is PubAckPacket
+  replacement.send (PubCompPacket --packet-id=ids[0])
+  third := replacement.receive as PublishPacket
+  expect-equals #[2] third.payload
+
 main:
   with-timeout --ms=10_000:
     messages-have-properties
     properties-of-received-messages-can-be-sent
     receive-maximum-is-respected
+    released-messages-count-after-reconnecting
     rejections-have-a-reason
     rejected-unsubscribe-keeps-the-subscription
     subscription-options-survive-a-lost-session

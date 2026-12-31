@@ -295,10 +295,28 @@ replacement-connection-replays-unacknowledged-data:
   broker.close
   broker.wait-closed
 
+// A subscriber that has nothing to acknowledge isn't stuck.
+idle-subscriber-stops-publishers:
+  listener := MemoryListener
+  broker := Broker listener
+      --limits=(BrokerLimits --deliveries=4 --write-timeout=(Duration --ms=500))
+  broker.start
+  idle := connect listener "idle" --clean
+  subscribe idle "b"
+  sleep --ms=600
+  busy := connect listener "busy" --clean
+  subscribe busy "a"
+  4.repeat: broker.publish "a" #[it]
+  expect (catch: broker.publish "b" #[9]) is CapacityError
+  expect-equals 0 broker.stats["dropped-messages"]
+  broker.close
+  broker.wait-closed
+
 main:
   with-timeout --ms=5_000:
     bounded-offline-delivery
     only-working-subscribers-stop-publishers
+    idle-subscriber-stops-publishers
     offline-messages-make-room
     retained-filter-and-reference-counts
     malformed-client-does-not-stop-broker

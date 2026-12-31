@@ -86,4 +86,9 @@ main:
   expect-equals (Duration --s=1) (retry.delay failure 0)
   expect-equals (Duration --s=4) (retry.delay failure 2)
   expect-null (retry.delay failure 3)
+  // Delays don't overflow.
+  slow := RetryPolicy --initial-delay=(Duration --h=3) --maximum-delay=(Duration --h=200_000)
+  expect-equals (Duration --h=6) (slow.delay failure 1)
+  [30, 63, 1000].do: expect-equals (Duration --h=200_000) (slow.delay failure it)
+  expect-equals Duration.ZERO ((RetryPolicy --initial-delay=Duration.ZERO).delay failure 1000)
   expect-null (retry.delay (ProtocolError "bad flags") 0)

@@ -243,6 +243,18 @@ test-topic-aliases:
   long := #[0x30, 27, 0, 21] + (ByteArray 21: 'a') + #[3, 0x23, 0, 1]
   expect (catch: receiver.read (io.Reader long)) is CapacityError
 
+test-text-and-counts:
+  // The payload can contain anything, but strings can't.
+  expect-equals #[0] ((decode #[0x30, 5, 0, 1, 'a', 0, 0]) as PublishPacket).payload
+  expect (catch: decode #[0x30, 4, 0, 1, 0, 0]) is MalformedError
+  // The encoder doesn't produce what the decoder rejects.
+  [64, 65].do: | count/int |
+    subscribe := SubscribePacket (List count: TopicQos "a$it") --packet-id=1
+    unsubscribe := UnsubscribePacket (List count: "a$it") --packet-id=1
+    [subscribe, unsubscribe].do: | packet/Packet |
+      failure := catch: decode (wire.encode packet)
+      expect-equals (count == 64) (failure == null)
+
 main:
   test-encodings
   test-short-forms
@@ -250,3 +262,4 @@ main:
   test-properties
   test-limits
   test-topic-aliases
+  test-text-and-counts

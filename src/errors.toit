@@ -47,7 +47,10 @@ Running out of memory is often temporary. For example, a TLS handshake needs a l
   memory for a short time. It doesn't mean that a packet or the storage is broken.
 */
 is-memory-error_ failure/any -> bool:
-  return failure == "ALLOCATION_FAILED" or failure == "OUT_OF_MEMORY" or failure == "MALLOC_FAILED"
+  // There might not be enough stack for `==`. This also compares the contents, and isn't a call.
+  return identical failure "ALLOCATION_FAILED"
+      or identical failure "OUT_OF_MEMORY"
+      or identical failure "MALLOC_FAILED"
 
 /**
 How long $retry-out-of-memory_ waits for memory.
@@ -98,6 +101,6 @@ If the stack can't grow, because there is no memory, then not even small functio
   fails before it has changed anything.
 Must be in a branch that is never taken. The SDK does the same with its `reserve-stack_`.
 */
-reserve-stack-for-handler_ -> none
+reserve-stack-for-handler_ -> any
     a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16 a17 a18 a19 a20 a21 a22 a23:
   unreachable

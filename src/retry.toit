@@ -22,8 +22,12 @@ class RetryPolicy:
   delay failure/any attempt/int -> Duration?:
     if failure is not ConnectionError: return null
     if attempts >= 0 and attempt >= attempts: return null
-    factor := 1 << (min attempt 30)
-    return Duration --us=(min maximum-delay.in-us (initial-delay.in-us * factor))
+    // Doubles step by step, since a single multiplication could overflow.
+    delay := initial-delay.in-us
+    (min attempt 63).repeat:
+      if delay > maximum-delay.in-us / 2: return maximum-delay
+      delay *= 2
+    return Duration --us=delay
 
 /**
 Tracks keepalive using timestamps; it performs no I/O and owns no task.
