@@ -101,6 +101,20 @@ class StrictFiles implements PayloadFiles:
     files.remove from
   remove name/string -> none: files.remove name --if-absent=: throw "NOT_FOUND"
 
+no-pending-file-without-memory:
+  files := FullFiles
+  store := FilePayloadStore files
+  expect-equals "OUT_OF_MEMORY" (catch: store.put 1 #[1])
+  expect files.files.is-empty
+
+class FullFiles extends StrictFiles:
+  failures/int := 2
+  rename from/string to/string -> none: fail_
+  remove name/string -> none:
+    fail_
+    super name
+  fail_ -> none: if failures-- > 0: throw "OUT_OF_MEMORY"
+
 removing-a-file-is-repeated:
   store := FilePayloadStore StrictFiles
   store.entries_ = FailingMap
@@ -141,7 +155,17 @@ slow-store-with-a-timeout:
   expect broker.stats["failure"] is StorageError
   broker.close
 
+  store = SlowStore
+  broker = Broker MemoryListener --store=store
+  broker.start
+  store.failure = "SD_REMOVED"
+  publisher := task:: catch: broker.publish "a" #[1] --retain
+  sleep --ms=5
+  publisher.cancel
+  expect (catch: with-timeout --ms=1_000: broker.wait-closed) is StorageError
+
 main:
+  no-pending-file-without-memory
   slow-store-with-a-timeout
   removing-is-repeated
   removing-a-file-is-repeated

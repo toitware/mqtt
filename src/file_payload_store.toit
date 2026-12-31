@@ -38,7 +38,7 @@ class FilePayloadStore implements PayloadStore:
     defer: | is-exception _ |
       if is-exception:
         entries_.remove key
-        catch: files_.remove pending
+        retry-out-of-memory_: files_.remove pending
     // First, so that there is no file without an entry.
     entries_[key] = [bytes.size, sha256 bytes]
     files_.write pending bytes

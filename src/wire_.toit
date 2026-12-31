@@ -178,7 +178,7 @@ class Wire:
       return decode-connect_ --level=body.uint8 body
     if kind == ConnAckPacket.TYPE:
       session-flags := body.uint8
-      if session-flags & 0xfe != 0: throw "reserved connack flags"
+      if session-flags & 0xfe != 0: throw (MalformedError "reserved connack flags")
       return-code := body.uint8
       properties := read-properties_ body --kind=kind
       return ConnAckPacket --return-code=return-code --session-present=(session-flags == 1)
@@ -232,15 +232,17 @@ class Wire:
       return PingReqPacket
     if kind == DisconnectPacket.TYPE:
       return DisconnectPacket
-    throw "invalid packet kind: $kind"
+    throw (MalformedError "invalid packet kind: $kind")
 
   /** Decodes the part of the CONNECT packet that follows the protocol level. */
   decode-connect_ --level/int body/Bytes -> ConnectPacket:
     if level != protocol-level: throw (UnsupportedVersionError level)
     flags := body.uint8
-    if flags & 1 != 0: throw "reserved connect flag"
+    if flags & 1 != 0: throw (MalformedError "reserved connect flag")
     has-will := flags & 0b0000_0100 != 0
-    if not has-will and flags & 0b0011_1000 != 0: throw "will flags without will"
+    if not has-will and flags & 0b0011_1000 != 0: throw (MalformedError "will flags without will")
+    will-qos := (flags >> 3) & 0b11
+    validate-qos_ will-qos
     keep-alive := Duration --s=body.uint16
     properties := read-properties_ body --kind=ConnectPacket.TYPE
     client-id := body.text
@@ -249,7 +251,7 @@ class Wire:
       will-properties := read-properties_ body --kind=Properties.WILL
       topic := body.text
       will = LastWill topic body.data
-          --qos=((flags >> 3) & 0b11)
+          --qos=will-qos
           --retain=(flags & 0b0010_0000 != 0)
           --properties=will-properties
     username := flags & 0b1000_0000 != 0 ? body.text : null
@@ -366,7 +368,7 @@ class Wire:
     return List codes.size: codes[it]
 
   static validate-qos_ qos/int -> none:
-    if not 0 <= qos <= 2: throw "invalid qos"
+    if not 0 <= qos <= 2: throw (MalformedError "invalid qos")
 
   static validate-id_ id/int?:
     if not id or not 1 <= id <= 0xffff: throw "invalid packet id"

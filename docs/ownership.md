@@ -86,6 +86,12 @@ identifiers they remember. The broker releases a payload after the PUBREC.
 
 None of this survives a restart of the program.
 
+There is one more limit. If the broker loses its session, and the connection breaks between the next CONNECT and its
+CONNACK, then the broker has a new session, and says so on the connection after that. The client can't know whether it
+is the old one. It subscribes again, which does no harm. But it assumes that the state of QoS 2 is still valid, since
+the opposite could deliver messages twice in the much more frequent case that nothing was lost. So a message whose
+handshake was in progress can be lost.
+
 ## Libraries
 
 Libraries whose name ends with an underscore, like `wire_`, are internal, and can change at any

@@ -116,6 +116,13 @@ test-malformed:
     #[0x30, 4, 0, 1, 0xff, 0],
     #[0x60, 2, 0, 1],
     #[0xd0, 1, 0],
+    #[0x30, 5, 0, 1, 't', 1, 0x7f],                 // Unknown property.
+    #[0x30, 7, 0, 1, 't', 3, 0x21, 0, 1],           // Property of a different packet.
+    #[0x36, 6, 0, 1, 't', 0, 1, 0],                 // QoS is 3.
+    #[0x00, 0],                                     // Not a packet type.
+    #[0x10, 14, 0, 4, 'M', 'Q', 'T', 'T', 5, 1, 0, 0, 0, 0, 1, 'a'],  // Reserved flag.
+    // The QoS of the last will is 3.
+    #[0x10, 21, 0, 4, 'M', 'Q', 'T', 'T', 5, 0x1c, 0, 0, 0, 0, 1, 'a', 0, 0, 1, 't', 0, 1, 1],
   ].do: | bytes/ByteArray |
     expect-equals ReasonCode.MALFORMED-PACKET (ReasonCode.from-failure (catch: decode bytes))
 

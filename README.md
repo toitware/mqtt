@@ -62,8 +62,8 @@ connection but cannot promise the socket will remain alive afterwards.
 
 The owner restores desired subscriptions when the broker loses its session and
 replays pending messages with QoS 1 and 2. If the broker rejects a restored subscription, then the
-client fails. Keepalive zero disables pings; otherwise a missing
-PINGRESP closes the attempt. There is no implicit PUBACK delivery deadline:
+client fails. Keepalive zero disables pings; otherwise the client
+connects again if it receives nothing at all, not even PINGRESP, for an interval after a ping. There is no implicit PUBACK delivery deadline:
 applications can bound receipt waits and explicitly close if their delivery policy
 requires abandoning the client. `close` is a bounded graceful shutdown;
 `close --force` aborts the attempt. Both wake blocked admission calls. Neither

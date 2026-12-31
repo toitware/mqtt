@@ -93,9 +93,10 @@ class SocketLink implements Link:
     return socket_.out.try-write bytes 0 bytes.size
   close -> none:
     if closed_: return
-    closed_ = true
-    retry-out-of-memory_: socket_.close
-    if network_: retry-out-of-memory_: network_.close
+    failure := retry-out-of-memory_: socket_.close
+    network-failure := network_ ? (retry-out-of-memory_: network_.close) : null
+    // If there was no memory for a long time, then the next call tries it again.
+    closed_ = not is-memory-error_ failure and not is-memory-error_ network-failure
 
 /** Adapts a listening socket; its network interface remains owned by the caller. */
 class TcpListener implements Listener:

@@ -4,6 +4,7 @@
 
 import io
 import .bytes_
+import .errors
 import .packets
 import .topics
 
@@ -174,8 +175,8 @@ class Properties:
     while not fields.is-empty:
       // All identifiers are smaller than 128. So a varint is a single byte.
       id := fields.uint8
-      specification := SPECIFICATION_.get id --if-absent=: throw "unknown property $id"
-      if specification[1] and not specification[1].contains kind: throw "misplaced property $id"
+      specification := SPECIFICATION_.get id --if-absent=: throw (MalformedError "unknown property $id")
+      if specification[1] and not specification[1].contains kind: throw (MalformedError "misplaced property $id")
       value := decode-value_ specification[0] fields
       check-value_ id value
       if id == USER-PROPERTY or (id == SUBSCRIPTION-ID and kind == PublishPacket.TYPE):

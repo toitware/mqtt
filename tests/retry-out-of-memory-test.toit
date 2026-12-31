@@ -28,7 +28,22 @@ grow-stack depth/int -> int:
   if depth == 0: return 0
   return 1 + (grow-stack depth - 1)
 
+/** Nobody waits forever. */
+gives-up:
+  start := Time.monotonic-us
+  failure := retry-out-of-memory_: throw "OUT_OF_MEMORY"
+  expect-equals "OUT_OF_MEMORY" failure
+  expect (4_900_000 <= Time.monotonic-us - start <= 10_000_000)
+  // Other exceptions aren't repeated.
+  calls := 0
+  failure = retry-out-of-memory_:
+    calls++
+    throw "OTHER"
+  expect-equals "OTHER" failure
+  expect-equals 1 calls
+
 main:
+  gives-up
   set-max-heap-size_ 200_000
   grow-stack 300
   retry-out-of-memory_: null

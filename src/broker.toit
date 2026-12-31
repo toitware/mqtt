@@ -110,8 +110,9 @@ class Broker:
   /** Starts accepting clients. Observe its lifetime with wait-closed. */
   start -> none:
     if started_: throw "ALREADY_STARTED"
-    started_ = true
+    // In this order, so that the broker can still be closed if there isn't enough memory for the task.
     task --background:: run_
+    started_ = true
 
   /**
   Stops accepting connections, closes all clients, and waits until everything is cleaned up.
@@ -169,7 +170,8 @@ class Broker:
   */
   guard-storage_ [block] -> none:
     defer: | is-exception exception |
-      if is-exception and exception.value is StorageError: stop_ --reason=exception.value
+      if is-exception and exception.value is StorageError:
+        critical-do --no-respect-deadline: stop_ --reason=exception.value
     critical-do --no-respect-deadline: block.call
 
   stop_ --reason=null:

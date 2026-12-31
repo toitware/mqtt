@@ -62,7 +62,8 @@ MAX-MEMORY-WAIT-US_ ::= 5_000_000
 /**
 Calls the $block, and calls it again if there isn't enough memory.
 
-Waits in between, so that other tasks can release memory. Gives up after a few seconds.
+Waits in between, so that other tasks can release memory. Gives up after a few seconds, also in a
+  task that is canceled.
 Returns the exception of the last call, or null.
 
 Use this for everything that must not be skipped, like closing a connection, or
