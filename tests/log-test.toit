@@ -5,10 +5,13 @@
 import expect show *
 import log as logging  // The target has a method with the name "log".
 import mqtt
-import mqtt.broker show Broker
+import mqtt.broker show Broker BrokerLimits
 import mqtt.link show Link
 import mqtt.packets show *
-import mqtt.payload-store show MemoryPayloadStore
+import mqtt.payload-store show MemoryPayloadStore StorageError
+import mqtt.topic-qos show TopicQos
+import mqtt.v5 as v5
+import mqtt.wire-v5_ show WireV5
 import .support.peer
 
 /** Collects the lines of the log. */
@@ -163,10 +166,117 @@ close-by-the-reader:
   peer.close
   with-timeout --ms=1_000: client.wait-closed
 
+broker-can-not-forge-lines:
+  lines := Lines
+  peer := Peer --wire=(WireV5 --max-packet-size=1024)
+  connector := ScriptConnector
+  connector.links.add peer.client-link
+  client := v5.Client --connector=connector --options=(v5.SessionOptions --client-id="c")
+      --logger=lines.logger
+  client.start
+  peer.receive
+  peer.send
+      ConnAckPacket --return-code=v5.ReasonCode.NOT-AUTHORIZED
+          --properties=(v5.Properties.from-map {v5.Properties.REASON-STRING: "no\nforged"})
+  failure := catch: client.wait-closed
+  expect-equals "no\nforged" (failure as v5.ReasonError).message
+  lines.wait-for "client failed"
+  expect-not (lines.lines.any: it.contains "forged")
+
+/** A store that fails after some time. */
+class SlowBrokenStore extends MemoryPayloadStore:
+  put key/int payload/ByteArray -> none:
+    sleep --ms=50
+    throw "DISK_ERROR"
+
+// The broker must stop, even if the client whose message couldn't be stored has a newer connection.
+storage-failure-during-takeover:
+  lines := Lines
+  listener := MemoryListener
+  broker := Broker listener --logger=lines.logger --store=SlowBrokenStore
+  broker.start
+  2.repeat: | connection/int |
+    peer := Peer
+    listener.add peer.client-link
+    peer.send
+        ConnectPacket "same" --clean-session=false --username=null --password=null
+            --keep-alive=Duration.ZERO
+            --last-will=null
+    if connection == 0:
+      expect peer.receive is ConnAckPacket
+      peer.send (SubscribePacket [TopicQos "a"] --packet-id=1)
+      expect peer.receive is SubAckPacket
+      peer.send (PublishPacket "a" #[1] --qos=1 --retain=false --packet-id=2)
+      sleep --ms=10
+  expect (catch: with-timeout --ms=2_000: broker.wait-closed) is StorageError
+
+/** A link that can't write anymore after some packets. Closing it ends the reader normally. */
+class StuckLink implements Link:
+  link/Link
+  remaining/int := 2
+  constructor .link:
+  read -> ByteArray?: return link.read
+  write bytes/ByteArray -> int:
+    if remaining == 0: sleep --ms=10_000
+    remaining--
+    return link.write bytes
+  close -> none: link.close
+
+writer-failure-is-reported:
+  lines := Lines
+  listener := MemoryListener
+  broker := Broker listener --logger=lines.logger
+      --limits=(BrokerLimits --write-timeout=(Duration --ms=50))
+  broker.start
+  peer := Peer
+  listener.add (StuckLink peer.client-link)
+  peer.send
+      ConnectPacket "stuck" --clean-session --username=null --password=null
+          --keep-alive=Duration.ZERO
+          --last-will=null
+  expect peer.receive is ConnAckPacket
+  peer.send (SubscribePacket [TopicQos "a"] --packet-id=1)
+  expect peer.receive is SubAckPacket
+  broker.publish "a" #[1]
+  lines.wait-for "client failed client=stuck error=WRITE_FAILED"
+  broker.close
+
+/** A log that is slow, and notes the state of the client when it's called. */
+class StateTarget implements logging.Target:
+  client/mqtt.Client? := null
+  states/List := []
+  log level/int message/string names/List? keys/List? values/List? -> none:
+    if message != "not connected": return
+    states.add client.connection-state
+    sleep --ms=20
+    states.add client.connection-state
+
+state-while-logging:
+  target := StateTarget
+  peer := Peer
+  connector := ScriptConnector
+  connector.links.add peer.client-link
+  client := mqtt.Client --connector=connector --options=(mqtt.SessionOptions --client-id="c")
+      --logger=(logging.Logger logging.DEBUG-LEVEL target)
+  target.client = client
+  client.start
+  peer.accept
+  client.wait-connected
+  peer.close
+  while target.states.size < 2: sleep --ms=1
+  expect-equals ["reconnecting", "reconnecting"] target.states
+  // The connection was closed before that.
+  expect peer.client-link.outgoing.closed
+  client.close
+
 main:
   with-timeout --ms=5_000:
     client-and-broker
     clients-can-not-forge-lines
+    state-while-logging
+    broker-can-not-forge-lines
+    storage-failure-during-takeover
+    writer-failure-is-reported
     broken-log
     close-while-logging
     close-while-the-broker-fails

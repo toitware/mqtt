@@ -117,7 +117,7 @@ class TcpListener implements Listener:
     return null
   close -> none:
     closed_ = true
-    catch: socket_.close
+    retry-out-of-memory_: socket_.close
 
 class LinkReader_ extends io.Reader:
   link_/Link

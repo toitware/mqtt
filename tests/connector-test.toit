@@ -138,10 +138,31 @@ close-again-from-the-connector:
   expect-null connector.failure
   expect-equals "closed" client.connection-state
 
+/** A server that can't be closed at first. */
+monitor FullServer implements tcp.ServerSocket:
+  attempts := 0
+  is-closed := false
+  local-address -> net.SocketAddress: unreachable
+  accept -> tcp.Socket?:
+    await: is-closed
+    throw "CLOSED"
+  close -> none:
+    if attempts++ == 0: throw "OUT_OF_MEMORY"
+    is-closed = true
+
+closing-a-listener-is-repeated:
+  socket := FullServer
+  broker := server.Broker (TcpListener socket)
+  broker.start
+  sleep --ms=10
+  broker.close
+  expect socket.is-closed
+
 main:
   with-timeout --ms=5_000:
     network-is-closed-after-timeout
     close-again-from-the-connector
+    closing-a-listener-is-repeated
     network-is-closed-after-cancelation
     takeover-is-not-a-failure
     empty-read-is-an-error

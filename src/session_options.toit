@@ -32,7 +32,7 @@ class SessionOptions:
     lower, then the server detects disconnects faster, but the client needs to send
     more messages.
   If $keep-alive is set to 0, the broker does not disconnect due to inactivity, and
-    the client won't send any ping requests.
+    the client won't send any ping requests. It must be a whole number of seconds.
 
   When provided, the $last-will configuration is used to send when the client
     disconnects ungracefully.
@@ -41,7 +41,7 @@ class SessionOptions:
     publishes, subscriptions, and unsubscriptions. Admission blocks until an
     operation completes or the client closes. Don't exceed the number of unacknowledged
     messages that an MQTT 3.1.1 broker accepts, since it can't tell the client and might drop
-    messages. Separate byte limits are configured on Client. Keepalive is a whole number of seconds; zero disables pings.
+    messages. The limits for the bytes are parameters of the client.
   */
   constructor
       --.client-id

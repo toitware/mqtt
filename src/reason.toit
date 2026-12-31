@@ -81,7 +81,7 @@ Either the broker rejected it, or the client knew that the broker would do so.
 class ReasonError extends MqttError:
   /** One of the constants in $ReasonCode. */
   code/int
-  /** An optional explanation for humans. */
+  /** An optional explanation for humans. If it's from the broker, then it can contain any character. */
   message/string?
   /** The broker that should be used instead, if there is one. */
   server-reference/string?
@@ -93,6 +93,8 @@ class ReasonError extends MqttError:
 
   stringify -> string:
     result := "$kind: reason 0x$(%02x code)"
-    if message: result += " ($message)"
+    // The peer must not be able to forge lines of the log.
+    if message and (message.to-byte-array.any: it < ' ' or it == 0x7f): result += " (not printable)"
+    else if message: result += " ($message)"
     if cause: result += ": $cause"
     return result

@@ -26,8 +26,9 @@ class RetryPolicy:
     delay := initial-delay.in-us
     (min attempt 63).repeat:
       if delay > maximum-delay.in-us / 2: return maximum-delay
-      delay *= 2
-    return Duration --us=delay
+      // The client may try again immediately, but not again and again.
+      delay = max 1_000 delay * 2
+    return Duration --us=(min maximum-delay.in-us delay)
 
 /**
 Tracks keepalive using timestamps; it performs no I/O and owns no task.

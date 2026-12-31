@@ -90,5 +90,10 @@ main:
   slow := RetryPolicy --initial-delay=(Duration --h=3) --maximum-delay=(Duration --h=200_000)
   expect-equals (Duration --h=6) (slow.delay failure 1)
   [30, 63, 1000].do: expect-equals (Duration --h=200_000) (slow.delay failure it)
-  expect-equals Duration.ZERO ((RetryPolicy --initial-delay=Duration.ZERO).delay failure 1000)
+  // Trying again immediately is possible, but only once.
+  eager := RetryPolicy --initial-delay=Duration.ZERO
+  expect-equals [0, 1, 2, 4] (List 4: (eager.delay failure it).in-ms)
+  expect-equals (Duration --s=30) (eager.delay failure 1000)
+  never := RetryPolicy --initial-delay=Duration.ZERO --maximum-delay=Duration.ZERO
+  expect-equals Duration.ZERO (never.delay failure 1000)
   expect-null (retry.delay (ProtocolError "bad flags") 0)

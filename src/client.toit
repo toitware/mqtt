@@ -89,12 +89,12 @@ class Client:
   The $max-packet-size is the limit for a whole packet, in both directions. The client drops
     larger messages from the broker; see $dropped-messages.
 
-  The $max-pending-bytes limit all operations that aren't completed yet. When they are
+  The $max-pending-bytes limits all operations that aren't completed yet. When they are
     exhausted, then $publish, $subscribe, and $unsubscribe wait. The number of operations
     is limited by $SessionOptions.max-pending.
 
   The inbox holds at most $max-incoming messages with together $max-incoming-bytes bytes
-    (topics and payloads). When it is full, then the client stops reading; see $receive.
+    (topics, payloads, and the properties of MQTT 5). When it is full, then the client stops reading; see $receive.
     One more message, which has been read already, is waiting for room.
 
   By default, the byte limits are 8 KB, but always large enough for the largest packet. The
@@ -197,6 +197,9 @@ class Client:
   Normal shutdown sends DISCONNECT if online, within the I/O timeout. Force
     aborts the attempt immediately. Accepted but unacknowledged operations fail
     with CLIENT_CLOSED; already completed receipts remain unchanged.
+  If the client is still connecting, then this method doesn't wait for that, and closes the
+    connection without DISCONNECT. If the broker has already accepted it, then it publishes the
+    last will.
 
   Doesn't throw if the client has failed; see $wait-closed for that. Doesn't wait if it's called
     by the client itself, for example in an authenticator or a connector.

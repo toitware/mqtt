@@ -71,6 +71,9 @@ class PayloadPool_:
   remove_ key/int -> any:
     return retry-out-of-memory_: critical-do --no-respect-deadline: store_.remove key
 
+  /** The number of references to the payload with this $key. */
+  references key/int -> int: return entries_[key][1]
+
   retain key/int:
     entries_[key][1]++
 

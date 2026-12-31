@@ -6,7 +6,7 @@ import expect show *
 import mqtt.broker show *
 import mqtt.broker-state_ show BrokerState_
 import mqtt.errors show CapacityError
-import mqtt.link show PacketConnection_
+import mqtt.link show Link Listener PacketConnection_
 import mqtt.packets show *
 import mqtt.last-will show *
 import mqtt.topic-qos show *
@@ -312,12 +312,68 @@ idle-subscriber-stops-publishers:
   broker.close
   broker.wait-closed
 
+// Dropping messages for others must help. Here retained messages need most of the room.
+rejected-messages-do-not-drop-others:
+  listener := MemoryListener
+  broker := Broker listener --limits=(BrokerLimits --payload-bytes=1000 --packet-bytes=1000)
+  broker.start
+  broker.publish "retained" (ByteArray 700) --retain
+  ["offline", "other"].do:
+    offline := connect listener it
+    subscribe offline "q"
+    offline.send DisconnectPacket
+    expect-null offline.receive
+  2.repeat: broker.publish "q" (ByteArray 50)
+  online := connect listener "online" --clean
+  subscribe online "big"
+
+  expect (catch: broker.publish "big" (ByteArray 500)) is CapacityError
+  rejected := Peer
+  listener.add rejected.client-link
+  rejected.send
+      ConnectPacket "will" --clean-session --username=null --password=null
+          --keep-alive=Duration.ZERO
+          --last-will=(LastWill "w" (ByteArray 500) --qos=1)
+  expect-equals 3 (rejected.receive as ConnAckPacket).return-code
+  expect-equals 4 broker.stats["deliveries"]
+  expect-equals 0 broker.stats["dropped-messages"]
+
+  // One payload has to go. It's gone when both sessions have lost it.
+  broker.publish "big" (ByteArray 250)
+  expect-equals (ByteArray 250) (online.receive as PublishPacket).payload
+  expect-equals 2 broker.stats["dropped-messages"]
+  expect-equals 1000 broker.stats["payload-bytes"]
+  broker.close
+  broker.wait-closed
+
+/** Gets a client while the broker is closing. */
+class LateListener implements Listener:
+  peer/Peer
+  is-closed/bool := false
+  constructor .peer:
+  accept -> Link?:
+    if is-closed: return null
+    // Doesn't react to a cancelation, only to $close.
+    critical-do: while not is-closed: sleep --ms=1
+    return peer.client-link
+  close -> none: is-closed = true
+
+closing-while-a-client-connects:
+  peer := Peer
+  broker := Broker (LateListener peer)
+  broker.start
+  sleep --ms=10
+  broker.close
+  expect peer.client-link.outgoing.closed
+
 main:
   with-timeout --ms=5_000:
     bounded-offline-delivery
     only-working-subscribers-stop-publishers
     idle-subscriber-stops-publishers
     offline-messages-make-room
+    closing-while-a-client-connects
+    rejected-messages-do-not-drop-others
     retained-filter-and-reference-counts
     malformed-client-does-not-stop-broker
     session-capacity-and-expiry

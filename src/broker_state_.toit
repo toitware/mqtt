@@ -37,7 +37,15 @@ class BrokerLimits:
   deliveries/int
   retained/int
   payload-bytes/int
+  /**
+  The size of the largest packet of a client.
+
+  Clients that use MQTT 5 learn this limit. All others lose their connection if they exceed it, or
+    $topic-bytes, and a client that sends the same message again after reconnecting never gets rid
+    of it. So these limits must be large enough for the messages of such clients.
+  */
   packet-bytes/int
+  /** The size of the longest topic or filter. See $packet-bytes. */
   topic-bytes/int
   client-id-bytes/int
   session-expiry/Duration
@@ -368,11 +376,13 @@ monitor BrokerState_:
     old/StoredMessage_? := message.retain ? (retained_.get message.topic) : null
     keep := message.retain and message.payload-size > 0
     if keep and not old and retained_.size >= limits_.retained: throw (CapacityError "retained topics")
-    if content and (keep or not recipients.is-empty):
-      may-drop := message.qos > 0 or message.retain
-      if not (make-room_ 0 --bytes=content.size --drop=may-drop now) and not may-drop:
-        dropped-messages += recipients.size
-        return
+    // Now that nothing else can reject the message, it may replace others.
+    may-drop := message.qos > 0 or message.retain
+    bytes := content and (keep or not recipients.is-empty) ? content.size : 0
+    if not make-room_ recipients.size --bytes=bytes --drop=may-drop now:
+      if may-drop: throw (CapacityError "stored payload bytes")
+      dropped-messages += recipients.size
+      return
     // All recipients have room. From here on, only the memory can run out.
     if keep or not recipients.is-empty:
       // This function has its own reference, which it releases at the end.
@@ -539,10 +549,12 @@ monitor BrokerState_:
   Whether the $session can take a message, if the same message is also for $others sessions.
 
   The $added messages are already for this session, but not in its queue yet.
+  Doesn't drop anything, but takes into account what $make-room_ can drop.
   */
   has-room_ session/BrokerSession_ qos/int now/int --others/int --added/int=0 -> bool:
     if session.deliveries.size + added >= limits_.queued-per-session: return false
-    return make-room_ (others + 1) --drop=(qos > 0) now
+    count := others + 1
+    return (is-room_ count 0) or (qos > 0 and (can-make-room_ count 0 now))
 
   /**
   Whether nobody knows when the client of the $session will take its messages.
@@ -559,13 +571,42 @@ monitor BrokerState_:
   /**
   Makes room for $count more messages in queues, and $bytes more in the store.
 
-  If $drop is true, then drops messages for blocked sessions if that's necessary.
+  If $drop is true, then drops messages for blocked sessions if that's necessary, and if it helps.
   Returns whether there is enough room.
   */
   make-room_ count/int --bytes/int=0 --drop/bool=true now/int -> bool:
-    while delivery-count_ + count > limits_.deliveries or pool_.bytes + bytes > limits_.payload-bytes:
-      if not drop or bytes > limits_.payload-bytes or not drop-blocked_ now: return false
+    if is-room_ count bytes: return true
+    if not drop or not can-make-room_ count bytes now: return false
+    while not is-room_ count bytes:
+      if not drop-blocked_ now: return false
     return true
+
+  is-room_ count/int bytes/int -> bool:
+    return delivery-count_ + count <= limits_.deliveries and pool_.bytes + bytes <= limits_.payload-bytes
+
+  /**
+  Whether there would be enough room without the messages that $drop-blocked_ can drop.
+
+  Otherwise a message that is rejected anyway would cost other clients theirs.
+  */
+  can-make-room_ count/int bytes/int now/int -> bool:
+    count -= limits_.deliveries - delivery-count_
+    bytes -= limits_.payload-bytes - pool_.bytes
+    // A payload is only gone when nobody needs it anymore.
+    dropped := bytes > 0 ? {:} : null
+    sessions_.do --values: | session/BrokerSession_ |
+      if not is-blocked_ session now: continue.do
+      for i := session.deliveries.size - 1; i >= 0; i--:
+        delivery/Delivery_ := session.deliveries[i]
+        if delivery.sent-generation != -1: break
+        count--
+        if dropped:
+          message := delivery.message
+          references := (dropped.get message.key --if-absent=: 0) + 1
+          dropped[message.key] = references
+          if references == (pool_.references message.key): bytes -= message.payload-size
+        if count <= 0 and bytes <= 0: return true
+    return false
 
   /**
   Drops the newest message of the blocked session that has the most messages.

@@ -238,8 +238,8 @@ class Broker:
     if client.attachment:
       if client.attachment.session.generation != client.attachment.generation:
         // The client has a newer connection. That isn't a failure.
-        failure = null
-      else if failure and writer-failure:
+        if failure is not StorageError: failure = null
+      else if writer-failure and failure is not StorageError and not client.is-graceful:
         // The writer closed the connection, and the reader only noticed that.
         failure = writer-failure
       detach-failure := retry-out-of-memory_:
