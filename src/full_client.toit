@@ -19,12 +19,16 @@ CLIENT-CLOSED-EXCEPTION ::= "CLIENT_CLOSED"
 /**
 A class that ensures that the connection to the broker is kept alive.
 
-When necessary sends ping packets to the broker.
+When necessary sends ping packets to the broker. Closes the connection if the broker
+  doesn't respond anymore.
 */
 class ActivityChecker_:
+  static NO-RESPONSE_ ::= "NO_RESPONSE_FROM_BROKER"
+
   connection_ /Connection_
   keep-alive_ /Duration
-  current-connection_ /Connection_? := null
+  /** When we started to send the last ping, or null if the broker responded since then. */
+  ping-sent-us_ /int? := null
 
   constructor .connection_ --keep-alive/Duration:
     keep-alive_ = keep-alive
@@ -35,22 +39,41 @@ class ActivityChecker_:
   Returns a duration for when it wants to be called again.
   */
   check -> Duration:
-    // TODO(florian): we should be more clever here:
-    // We should monitor when the transport starts writing, and when it gets a chunk through.
-    // Also, we should monitor that we actually get something from the server.
-    last-write-us := connection_.transport_.last-write-us
-    remaining-keep-alive-us := keep-alive_.in-us - (Time.monotonic-us - last-write-us)
-    if remaining-keep-alive-us > 0:
-      remaining-keep-alive := Duration --us=remaining-keep-alive-us
-      return remaining-keep-alive
-    else if not connection_.is-writing:
-      // TODO(florian): we need to keep track of whether we have sent a ping.
-      connection_.write PingReqPacket
-      return keep-alive_ / 2
-    else:
-      // TODO(florian): we are currently sending.
-      // We should detect timeouts on the sending.
+    transport := connection_.transport_
+    keep-alive-us := keep-alive_.in-us
+    now := Time.monotonic-us
+
+    // The time since when we have been waiting for data from the broker.
+    // If nobody is reading (because the user is still handling a packet), then we don't know
+    // whether the broker sent something.
+    waiting-since-us := transport.is-reading ? transport.reading-since-us : now
+
+    if ping-sent-us_:
+      if waiting-since-us > ping-sent-us_:
+        ping-sent-us_ = null
+      else:
+        remaining-us := ping-sent-us_ + keep-alive-us - now
+        if remaining-us > 0: return Duration --us=remaining-us
+        connection_.close --reason=NO-RESPONSE_
+        return keep-alive_
+
+    // Send a ping if the broker hasn't heard from us, or if we haven't heard from the broker.
+    remaining-us := (min transport.last-write-us waiting-since-us) + keep-alive-us - now
+    if remaining-us > 0: return Duration --us=remaining-us
+
+    if connection_.is-writing:
+      // As long as the write makes progress there is no need for a ping.
+      if waiting-since-us + keep-alive-us <= now and
+          transport.is-writing and transport.writing-since-us + keep-alive-us <= now:
+        connection_.close --reason=NO-RESPONSE_
       return keep-alive_
+
+    // Use the time before the write. The response can arrive before the write returns. The reader
+    // would then already wait for the next packet, and we would miss the response.
+    connection_.write PingReqPacket
+    // If the user is still handling a packet, then the response can't be seen.
+    if transport.is-reading: ping-sent-us_ = now
+    return keep-alive_
 
   run:
     while not Task.current.is-canceled and not connection_.is-closed:
@@ -859,6 +882,9 @@ class FullClient:
   */
   handling-latch_ /monitor.Latch := monitor.Latch
 
+  /** The task that runs the $handle method. */
+  handling-task_ /any := null
+
   /**
   A mutex to queue the senders.
 
@@ -946,6 +972,7 @@ class FullClient:
   handle [on-packet] -> none:
     if state_ != STATE-CONNECTED_: throw "INVALID_STATE"
     state_ = STATE-HANDLING_
+    handling-task_ = Task.current
 
     try:
       handling-latch_.set true
@@ -1059,6 +1086,17 @@ class FullClient:
 
     state_ = STATE-DISCONNECTED_
 
+    // The user might call close in a `finally` clause of a canceled task. We have to
+    // finish, as there won't be another chance to do so.
+    is-done := false
+    try:
+      critical-do: send-disconnect_
+      is-done = true
+    finally:
+      // The deadline of the task has passed. Don't leave a half-closed client behind.
+      if not is-done and state_ == STATE-DISCONNECTED_: close-force_
+
+  send-disconnect_ -> none:
     // We might be calling close from within the reconnection-strategy's callback.
     // If the connection is currently not alive simply force-close.
     if not connection_.is-alive:
@@ -1074,10 +1112,13 @@ class FullClient:
       // Otherwise we might not send a disconnect, even though we just reconnected (or are
       // reconnecting).
       connecting_.do:
-        if connection_.is-alive:
-          connection_.write DisconnectPacket
-        else:
-          close-force_
+        // The client could have been closed while we were waiting.
+        if state_ == STATE-CLOSING_ or state_ == STATE-CLOSED_ : return
+
+        // If the connection breaks while writing, then there is nobody to tell anymore.
+        if connection_.is-alive: catch: connection_.write DisconnectPacket
+        // If the broker was faster, then the client is already closed.
+        if state_ == STATE-DISCONNECTED_ and not connection_.is-alive: close-force_
 
   /**
   Forcefully closes the client.
@@ -1090,11 +1131,12 @@ class FullClient:
 
     state_ = STATE-CLOSING_
 
-    reconnection-strategy_.close
+    critical-do --no-respect-deadline:
+      reconnection-strategy_.close
 
-    // Shut down the connection, which will lead to the $handle method returning
-    //   which will then tear down the client.
-    connection_.close
+      // Shut down the connection, which will lead to the $handle method returning
+      //   which will then tear down the client.
+      connection_.close
 
   /**
   Whether the client is disconnected, closing or closed.
@@ -1128,6 +1170,10 @@ class FullClient:
     a new message on that topic.
   Not all MQTT brokers support $retain.
 
+  If $qos is 1, and too many messages haven't been acknowledged yet, waits for an acknowledgement
+    first. See the `--max-inflight` parameter of $SessionOptions. This limit doesn't apply when
+    this function is called from the block of $handle, as this would block the client forever.
+
   The $persistence-token parameter is used when a packet is sent with $qos equal to 1. In this case
     the $PersistedPacket that is given to the $PersistenceStore contains this token. The persistence
     store can use this information to avoid keeping the data in memory, or to clear data from
@@ -1144,7 +1190,12 @@ class FullClient:
     if qos == 0:
       send-publish_ topic byte-array-payload --packet-id=null --qos=qos --retain=retain
     else if  qos == 1:
-      ack-received-signal_.wait: session_.pending-count < session_.options.max-inflight
+      // The task that handles incoming packets also handles the acks. If it waited here, then
+      // no ack would ever arrive.
+      if Task.current != handling-task_:
+        ack-received-signal_.wait:
+          is-closed or session_.pending-count < session_.options.max-inflight
+      if is-closed: throw CLIENT-CLOSED-EXCEPTION
       packet-id := session_.next-packet-id
       // We need to tell the session_ to keep acks for this packet id before we
       // call 'set_pending_ack'. Otherwise we have a race condition where the
@@ -1319,6 +1370,11 @@ class FullClient:
             --is-initial-connection = is-initial-connection
             --reconnect-transport = :
               transport_.reconnect
+              if state_ == STATE-CLOSING_ or state_ == STATE-CLOSED_:
+                // The client was closed while the transport was connecting. Nobody else
+                // knows about the new connection.
+                transport_.close
+                throw CLIENT-CLOSED-EXCEPTION
               connection_ = Connection_ transport_
                   --keep-alive=session_.options.keep-alive
                   --logger=logger_
@@ -1373,9 +1429,10 @@ class FullClient:
           // The broker doesn't have our subscriptions anymore. This happens for clean
           // sessions, or if the broker was restarted.
           if had-session == false and not is-initial-connection and active-subscriptions_:
-            topics := active-subscriptions_.call
-            if not topics.is-empty:
-              connection_.write (SubscribePacket topics --packet-id=session_.next-packet-id)
+            // Use one packet for each topic, like when the client starts. Some brokers limit
+            // the number of topics in a packet. For example, AWS IoT only accepts 8.
+            active-subscriptions_.call.do: | topic/TopicQos |
+              connection_.write (SubscribePacket [topic] --packet-id=session_.next-packet-id)
 
           session_.do --pending: | persisted/PersistedPacket |
             packet-id := persisted.packet-id
@@ -1413,8 +1470,13 @@ class FullClient:
 
   /** Tears down the client. */
   tear-down_:
-    critical-do:
+    critical-do --no-respect-deadline:
       state_ = STATE-CLOSED_
       if reconnection-strategy_: reconnection-strategy_.close
-      connection_.close
+      if connection_: connection_.close
+      // Always close the transport. If there is no connection (when $connect was never
+      //   called), or if the last attempt to connect failed, then nothing else does it.
+      catch: transport_.close
       if not handling-latch_.has-value: handling-latch_.set false
+      // Wake up tasks that are waiting to publish.
+      ack-received-signal_.raise

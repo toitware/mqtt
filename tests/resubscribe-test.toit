@@ -31,6 +31,8 @@ test --session-present/bool:
           mqtt.PublishPacket "b/c" "message".to-byte-array --qos=0 --retain=false --packet-id=null
     connection.serve:
       if it is mqtt.SubscribePacket:
+        // Some brokers limit the number of topics in a packet.
+        expect-equals 1 (it as mqtt.SubscribePacket).topics.size
         (it as mqtt.SubscribePacket).topics.do: | topic/mqtt.TopicQos |
           subscriptions[connection.index][topic.topic] = topic.max-qos
       if connection.index == 0 and it is mqtt.PublishPacket:

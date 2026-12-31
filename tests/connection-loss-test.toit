@@ -4,6 +4,7 @@
 
 import expect show *
 import log
+import monitor
 import mqtt
 import mqtt.packets as mqtt
 import system
@@ -374,6 +375,7 @@ test-server-unavailable:
       sleep --ms=50
     else if connection.index == 1:
       connection.accept --no-session-present --return-code=mqtt.ConnAckPacket.SERVER-UNAVAILABLE
+      sleep --ms=50
     else:
       connection.accept
       connection.serve
@@ -394,6 +396,7 @@ test-give-up-reports-error:
         sleep --ms=50
       else:
         connection.accept --no-session-present --return-code=code
+        sleep --ms=50
     strategy := mqtt.RetryReconnectionStrategy --logger=LOGGER --attempt-delays=[
       Duration --ms=10,
       Duration --ms=10,
@@ -407,9 +410,13 @@ test-give-up-reports-error:
 
   // Closing the client isn't an error.
   errors := []
+  started := monitor.Latch
   broker := ScriptedBroker:: | connection/ScriptedConnection |
-    if connection.index == 0: connection.accept
+    if connection.index == 0:
+      connection.accept
+      started.get
   client := start broker --errors=errors
+  started.set true
   wait-until: broker.connection-count == 2
   client.close --force
   sleep --ms=100
