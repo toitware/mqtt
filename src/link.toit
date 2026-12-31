@@ -106,7 +106,10 @@ class TcpListener implements Listener:
     while not closed_:
       socket/tcp.Socket? := null
       failure := catch: socket = socket_.accept
-      if closed_: return null
+      if closed_:
+        // A client can connect while the listener is closed.
+        if socket: retry-out-of-memory_: socket.close
+        return null
       if failure: throw failure
       // The native listener can return null after a readiness race.
       if socket:

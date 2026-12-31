@@ -178,6 +178,32 @@ out-of-memory-between-attempts:
   client.close --force
   client.wait-closed
 
+class FailingWire extends Wire:
+  failures/int := 1
+  constructor: super --max-packet-size=1_000
+  encode packet/Packet -> ByteArray:
+    if packet is PublishPacket and failures-- > 0: throw "OUT_OF_MEMORY"
+    return super packet
+
+/** If a message with QoS 0 couldn't even be encoded, then it wasn't sent. */
+out-of-memory-before-sending-qos-0:
+  peers := [Peer, Peer]
+  connector := ScriptConnector
+  peers.do: connector.links.add it.client-link
+  client := mqtt.Client --connector=connector --wire_=FailingWire
+      --options=(mqtt.SessionOptions --client-id="fault-test" --keep-alive=Duration.ZERO)
+      --retry=(mqtt.RetryPolicy --initial-delay=Duration.ZERO --maximum-delay=Duration.ZERO)
+  client.start
+  peers[0].accept
+  client.wait-connected
+  receipt := client.publish "x" #[42] --qos=0
+  expect-null peers[0].receive
+  peers[1].accept
+  packet := (with-timeout --ms=5_000: peers[1].receive) as PublishPacket
+  expect-equals #[42] packet.payload
+  receipt.wait
+  client.close --force
+
 /** A message that was taken from the queue, but couldn't be sent, isn't lost. */
 out-of-memory-before-sending:
   peers := [Peer, Peer]
@@ -319,6 +345,7 @@ main:
     out-of-memory-while-closing
     out-of-memory-between-attempts
     out-of-memory-before-sending
+    out-of-memory-before-sending-qos-0
     close-interrupts-backoff
     retry-exhaustion-fails-queued-work
     authentication-is-not-retried

@@ -10,7 +10,8 @@ a publish and acknowledges QoS 1 only after admission succeeds.
 bytes per session, deliveries per session, total deliveries, retained topics,
 stored payload bytes, encoded packet bytes, topic bytes, and client ID bytes.
 The properties of MQTT 5 messages are stored in front of the payload, and count as part of it.
-Zero-length payloads still consume delivery/retained/session slots. There is no
+Messages with a zero-length payload still use a delivery slot of each receiver. A retained one removes the
+retained message of its topic. There is no
 unbounded offline queue. At capacity, subscriptions receive a failed SUBACK, new
 connections and sessions are refused, or a publisher is disconnected without PUBACK. Clients that use
 MQTT 5 stay connected, and get a PUBACK or PUBREC with an error instead. A publisher can
@@ -59,7 +60,8 @@ With `ram-bytes=0`, payloads are loaded only when needed. The broker serializes
 storage access; adapters must not call back into MQTT.
 
 If an operation of the storage fails because there isn't enough memory, then only the
-client that caused it is disconnected. Any other storage failure terminates the broker lifetime and wakes its waiters, because
+client that caused it is disconnected. The exception is removing a payload: the broker tries that again for a few
+seconds, and then stops. Any other storage failure terminates the broker lifetime and wakes its waiters, because
 continuing with uncertain payload ownership could silently lose acknowledged data.
 The real-filesystem tests cover eviction/readback, failed rename, corruption,
 quota enforcement, and cleanup. No particular SD hardware/filesystem is required

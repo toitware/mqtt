@@ -403,8 +403,15 @@ monitor BrokerState_:
       recipients.do: | entry/List |
         add-delivery_ entry[0] entry[1]
       if keep: with-reference_ message: retained_[message.topic] = message
-    if message.retain and not keep: retained_.remove message.topic
-    if old: pool_.release old.key
+    if old:
+      if keep: pool_.release old.key
+      else: remove-retained_ old
+
+  remove-retained_ message/StoredMessage_ -> none:
+    // This can run out of memory after the entry is gone.
+    failure := retry-out-of-memory_: retained_.remove message.topic
+    if failure and (retained_.contains message.topic): throw failure
+    pool_.release message.key
 
   /** Returns the delivery for a $session, or null if it has no subscription for the $message. */
   static match_ session/BrokerSession_ message/StoredMessage_ --is-publisher/bool -> Delivery_?:
@@ -483,8 +490,11 @@ monitor BrokerState_:
     check-current_ session generation
     return packet.topics.map: | filter/string |
       existed := session.subscriptions.contains filter
-      session.subscriptions.remove filter
-      if shared_: shared_.remove session filter
+      failure := retry-out-of-memory_:
+        // First, since the group must not contain a session without the subscription.
+        if shared_: shared_.remove session filter
+        session.subscriptions.remove filter
+      if failure: throw failure
       existed ? 0 : 0x11  // "No subscription existed".
 
   /**
@@ -544,6 +554,8 @@ monitor BrokerState_:
         return PubRelPacket --packet-id=id
     else if delivery and (packet is PubCompPacket) != delivery.is-released:
       throw (ProtocolError "unexpected acknowledgment")
+    else if delivery and delivery.qos == 2 and packet is PubAckPacket:
+      throw (ProtocolError "PUBACK for a message with QoS 2")
     if delivery: remove-delivery_ session delivery
     return null
 
@@ -675,9 +687,7 @@ monitor BrokerState_:
       if not (session.deliveries.any: it.is-expired now): continue.do
       (session.deliveries.filter: it.is-expired now).do: remove-delivery_ session it
     retained_.values.do: | message/StoredMessage_ |
-      if message.is-expired now:
-        retained_.remove message.topic
-        pool_.release message.key
+      if message.is-expired now: remove-retained_ message
 
   /** Ends expired sessions, removes expired retained messages, and publishes delayed wills. */
   expire now/int:

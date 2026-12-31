@@ -142,9 +142,12 @@ close-again-from-the-connector:
 monitor FullServer implements tcp.ServerSocket:
   attempts := 0
   is-closed := false
+  /** What accept returns when the server is closed. Otherwise it throws. */
+  last-socket/tcp.Socket? := null
   local-address -> net.SocketAddress: unreachable
   accept -> tcp.Socket?:
     await: is-closed
+    if last-socket: return last-socket
     throw "CLOSED"
   close -> none:
     if attempts++ == 0: throw "OUT_OF_MEMORY"
@@ -158,11 +161,30 @@ closing-a-listener-is-repeated:
   broker.close
   expect socket.is-closed
 
+/** The client of this connection must not wait for an answer. */
+client-connects-while-closing:
+  network := net.open
+  defer: network.close
+  real := network.tcp-listen 0
+  defer: real.close
+  peer := network.tcp-connect "localhost" real.local-address.port
+  defer: peer.close
+  socket := FullServer
+  socket.last-socket = real.accept
+  listener := TcpListener socket
+  accepted := Latch
+  task:: accepted.set listener.accept
+  sleep --ms=5
+  listener.close
+  expect-null accepted.get
+  expect-null (with-timeout --ms=1_000: peer.in.read)
+
 main:
   with-timeout --ms=5_000:
     network-is-closed-after-timeout
     close-again-from-the-connector
     closing-a-listener-is-repeated
+    client-connects-while-closing
     network-is-closed-after-cancelation
     takeover-is-not-a-failure
     empty-read-is-an-error

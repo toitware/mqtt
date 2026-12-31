@@ -100,6 +100,15 @@ class Client:
   By default, the byte limits are 8 KB, but always large enough for the largest packet. The
     client also drops messages that are larger than $max-incoming-bytes.
 
+  The client can be subscribed to at most $max-subscriptions filters at the same time. The receipt of
+    another subscription fails with a $CapacityError.
+
+  The $io-timeout limits opening a connection, the handshake with the broker, each write, and
+    a normal $close.
+
+  A broker for MQTT 3.1.1 may have at most $ClientState_.MAX-UNRELEASED messages with QoS 2 in flight.
+    Otherwise the client fails. Most brokers have a much lower limit.
+
   The $logger gets messages when the client connects, loses its connection, or drops a message.
 
   The $wire_ is for the clients of other protocol versions.
@@ -192,7 +201,9 @@ class Client:
     state_.lifetime.wait
 
   /**
-  Closes the client, and waits until its connection is closed, and all its tasks have ended.
+  Closes the client, and waits until its connection is closed.
+
+  All its tasks have been canceled by then, but the one that reads might still have to handle that.
 
   Normal shutdown sends DISCONNECT if online, within the I/O timeout. Force
     aborts the attempt immediately. Accepted but unacknowledged operations fail
@@ -552,7 +563,9 @@ class Client:
       if packet is PublishPacket and (packet as PublishPacket).qos == 0:
         // QoS 0 has no retry receipt: a failed write is an uncertain delivery.
         write-failure := catch: connection.write packet
-        if write-failure is CapacityError: throw write-failure
+        // In these cases nothing was sent. Without enough memory for the packet, the operation stays
+        // in $unsent_ for the next connection.
+        if write-failure is CapacityError or is-memory-error_ write-failure: throw write-failure
         state_.complete operation --failure=write-failure
         if write-failure:
           unsent_ = null

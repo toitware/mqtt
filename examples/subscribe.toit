@@ -12,6 +12,11 @@ main:
   subscription := client.subscribe "sensor/#"
   // The broker can send retained messages before it acknowledges the subscription. This task has
   // to receive them, and must not wait for the acknowledgment.
-  task:: subscription.wait
+  task::
+    failure := catch: subscription.wait
+    if failure:
+      print "Not subscribed: $failure"
+      // Ends the loop below.
+      client.close
   while message := client.receive:
     print "$message.topic: $message.payload.to-string"

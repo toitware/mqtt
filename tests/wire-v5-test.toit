@@ -190,6 +190,11 @@ test-properties:
   copied := Properties --correlation-data=buffer
   buffer[0] = 2
   expect-equals #[1] copied.correlation-data
+  // Nor does it change the packet by accident.
+  copied.correlation-data[0] = 2
+  expect-equals #[1] copied.correlation-data
+  received.user-properties.clear
+  expect-equals 64 received.user-properties.size
 
   expect-not-null (catch: Properties --expiry=(Duration --ms=1_500))
   expect-not-null (catch: Properties --expiry=(Duration --s=-1))
@@ -241,7 +246,12 @@ test-topic-aliases:
   // An alias isn't a way around the checks of a topic.
   check.call ReasonCode.PROTOCOL-ERROR #[0x30, 7, 0, 1, '#', 3, 0x23, 0, 1]
   long := #[0x30, 27, 0, 21] + (ByteArray 21: 'a') + #[3, 0x23, 0, 1]
-  expect (catch: receiver.read (io.Reader long)) is CapacityError
+  // The receiver of the packet has to reject the topic. That must also work for the next message.
+  long-topic := ((receiver.read (io.Reader long)) as PublishPacket).topic
+  expect-equals 21 long-topic.size
+  very-long := #[0x30, 56, 0, 50] + (ByteArray 50: 'a') + #[3, 0x23, 0, 1]
+  expect-equals 50 ((receiver.read (io.Reader very-long)) as PublishPacket).topic.size
+  expect-equals 24 ((receiver.read (io.Reader #[0x30, 6, 0, 0, 3, 0x23, 0, 1])) as PublishPacket).topic.size
 
 test-invalid-properties:
   [

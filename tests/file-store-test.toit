@@ -74,7 +74,47 @@ low-memory-disables-cache:
   expect-equals 400_000 (store.get 1).size
   expect-equals 400_000 store.cached-bytes
 
+/** A map that runs out of memory after removing an entry. The SDK does that when it shrinks the map. */
+class FailingMap extends Map:
+  failures/int := 1
+  remove key/any -> none:
+    super key
+    if failures-- > 0: throw "OUT_OF_MEMORY"
+
+/** The limit for all payloads must not shrink each time. */
+removing-is-repeated:
+  pool := PayloadPool_ MemoryPayloadStore 10
+  pool.entries_ = FailingMap
+  key := pool.add #[1, 2, 3] 2
+  pool.release key
+  expect-equals 3 pool.bytes
+  pool.release key
+  expect-equals 0 pool.bytes
+
+/** The files don't have to tolerate that a file is removed twice. */
+class StrictFiles implements PayloadFiles:
+  files/Map ::= {:}
+  write name/string bytes/ByteArray -> none: files[name] = bytes
+  read name/string --max-size/int -> ByteArray: return files[name]
+  rename from/string to/string -> none:
+    files[to] = files[from]
+    files.remove from
+  remove name/string -> none: files.remove name --if-absent=: throw "NOT_FOUND"
+
+removing-a-file-is-repeated:
+  store := FilePayloadStore StrictFiles
+  store.entries_ = FailingMap
+  cached := CachedPayloadStore store
+  cached.cache_ = FailingMap
+  pool := PayloadPool_ cached 10
+  key := pool.add #[1, 2, 3] 1
+  pool.release key
+  expect-equals 0 pool.bytes
+  expect-equals 0 cached.cached-bytes
+
 main:
+  removing-is-repeated
+  removing-a-file-is-repeated
   low-memory-disables-cache
   with-timeout --ms=5_000: background-storage-failure-stops-broker
   path := directory.mkdtemp "/tmp/mqtt-store-"

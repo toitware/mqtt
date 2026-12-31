@@ -16,7 +16,13 @@ A sender can replace a topic with a number, once it has sent both of them togeth
 class TopicAliases:
   /** The number of aliases that the peer may use. */
   max-incoming/int
-  /** The longest topic that is remembered for the peer. */
+  /**
+  The longest topic that is completely remembered for the peer.
+
+  Longer ones are cut, but are still longer than this limit. So the receiver rejects each message
+    with such a topic, as it would without aliases. If this class threw, then the peer would lose
+    its connection, and would send the same message on the next one.
+  */
   max-topic-size/int
   /** The number of aliases that the peer accepts. */
   max-outgoing/int := 0
@@ -37,8 +43,10 @@ class TopicAliases:
     if topic == "":
       topic = incoming_.get alias --if-absent=: throw (ProtocolError "unknown topic alias")
     else:
-      if topic.size > max-topic-size: throw (CapacityError "topic alias bytes")
-      incoming_[alias] = topic
+      // The longest rune has four bytes.
+      incoming_[alias] = topic.size <= max-topic-size + 4
+          ? topic
+          : topic.copy 0 (max-topic-size + 4) --force-valid
     return packet.with topic (packet.properties.with {Properties.TOPIC-ALIAS: null})
 
   /**

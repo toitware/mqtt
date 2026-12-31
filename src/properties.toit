@@ -176,9 +176,10 @@ class Properties:
       if specification[1] and not specification[1].contains kind: throw "misplaced property $id"
       value := decode-value_ specification[0] fields
       check-value_ id value
-      if id == USER-PROPERTY and user-properties.size >= MAX-USER-PROPERTIES: continue
       if id == USER-PROPERTY or (id == SUBSCRIPTION-ID and kind == PublishPacket.TYPE):
-        (values_.get id --init=: []).add value
+        list/List := values_.get id --init=: []
+        if id == USER-PROPERTY and list.size >= MAX-USER-PROPERTIES: continue
+        list.add value
       else:
         if values_.contains id: throw "duplicate property $id"
         values_[id] = value
@@ -188,9 +189,14 @@ class Properties:
     if not 0 <= seconds <= MAX-UINT32 or duration.in-us % 1_000_000 != 0: throw "INVALID_ARGUMENT"
     return seconds
 
-  /** Returns the value of the property with the given $id, or null. */
+  /**
+  Returns the value of the property with the given $id, or null.
+
+  Byte arrays and lists are copies, since a packet might still need its properties.
+  */
   operator [] id/int -> any:
-    return values_.get id
+    value := values_.get id
+    return value is ByteArray or value is List ? value.copy : value
 
   is-empty -> bool: return values_.is-empty
 
@@ -208,10 +214,10 @@ class Properties:
   response-topic -> string?: return values_.get RESPONSE-TOPIC
 
   /** The data that the response to this message must have as well. */
-  correlation-data -> ByteArray?: return values_.get CORRELATION-DATA
+  correlation-data -> ByteArray?: return this[CORRELATION-DATA]
 
   /** A list of $UserProperty objects. */
-  user-properties -> List: return values_.get USER-PROPERTY --if-absent=: []
+  user-properties -> List: return this[USER-PROPERTY] or []
 
   /** Returns a copy, where the given $values replace the current ones. Null removes a value. */
   with values/Map -> Properties:

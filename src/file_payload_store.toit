@@ -51,7 +51,12 @@ class FilePayloadStore implements PayloadStore:
     return bytes
 
   remove key/int -> none:
-    files_.remove "$(key).payload"
+    // An earlier call might have run out of memory after removing the file.
+    entry := entries_.get key
+    if not entry: return
+    if entry[1]:
+      files_.remove "$(key).payload"
+      entry[1] = null
     entries_.remove key
 
 /**
@@ -77,9 +82,8 @@ class CachedPayloadStore implements PayloadStore:
   get key/int -> ByteArray:
     cached/ByteArray? := cache_.get key
     if cached:
-      cache_.remove key
-      cached-bytes -= cached.size
       catch --unwind=(: not is-memory-error_ it):
+        uncache_ key
         cache_[key] = cached
         cached-bytes += cached.size
       return cached
@@ -89,22 +93,24 @@ class CachedPayloadStore implements PayloadStore:
 
   remove key/int -> none:
     backing_.remove key
-    if cache_.contains key:
-      cached-bytes -= cache_[key].size
-      cache_.remove key
+    uncache_ key
+
+  /** Removes the payload from the cache. Can be repeated if it runs out of memory. */
+  uncache_ key/int -> none:
+    bytes/ByteArray? := cache_.get key
+    if bytes:
+      cache_[key] = null
+      cached-bytes -= bytes.size
+    cache_.remove key
 
   /** Adds the $bytes to the cache, unless there isn't enough memory for them. */
   try-cache_ key/int bytes/ByteArray:
     catch --unwind=(: not is-memory-error_ it): cache_ key bytes
 
   cache_ key/int bytes/ByteArray:
-    if cache_.contains key:
-      cached-bytes -= cache_[key].size
-      cache_.remove key
+    uncache_ key
     if bytes.size > budget_ or budget_ == 0: return
     while not cache_.is-empty and cached-bytes + bytes.size > budget_:
-      oldest := cache_.first
-      cached-bytes -= cache_[oldest].size
-      cache_.remove oldest
+      uncache_ cache_.first
     cache_[key] = ByteArray.from bytes
     cached-bytes += bytes.size

@@ -866,6 +866,28 @@ dropping-messages-with-properties:
   expect-equals 1 broker.stats["dropped-messages"]
   broker.close
 
+/** The client must not lose its connection, since it would send the message again on the next one. */
+long-topic-with-an-alias:
+  with-broker --max-topic-aliases=2: | listener broker/Broker |
+    peer := connect listener "x"
+    end := #[0, 7, 3, 0x23, 0, 1, 1]  // The packet identifier, the alias, and the payload.
+    peer.send-bytes #[0x32, 0xb5, 2, 1, 44] + (ByteArray 300: 'x') + end
+    expect-equals ReasonCode.QUOTA-EXCEEDED (peer.receive as PubAckPacket).reason-code
+    // This one only has the alias.
+    peer.send-bytes #[0x32, 9, 0, 0] + end
+    expect-equals ReasonCode.QUOTA-EXCEEDED (peer.receive as PubAckPacket).reason-code
+    peer.send-bytes #[0x32, 10, 0, 1, 'a'] + end
+    expect-equals 0 (peer.receive as PubAckPacket).reason-code
+
+puback-for-qos-2:
+  with-broker: | listener broker/Broker |
+    peer := connect listener "x"
+    subscribe peer (TopicQos "a" --max-qos=2)
+    broker.publish "a" #[1] --qos=2
+    message := receive-publish peer --no-acknowledge
+    peer.send (PubAckPacket --packet-id=message.packet-id)
+    expect-equals ReasonCode.PROTOCOL-ERROR (peer.receive as DisconnectPacket).reason-code
+
 main:
   with-timeout --ms=50_000:
     connack-has-the-limits
@@ -886,6 +908,8 @@ main:
     shared-messages-prefer-connected-clients
     shared-messages-survive-their-session
     topic-aliases
+    long-topic-with-an-alias
+    puback-for-qos-2
     authentication-exchange
     old-broker-refuses-mqtt-5
     full-queues-drop-messages-with-qos-0

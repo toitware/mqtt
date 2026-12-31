@@ -13,7 +13,8 @@ The broker serializes access and owns every key. Put must publish a complete
   broker before put, regardless of whether the backend uses RAM or external storage.
 
 Any exception stops the broker, except for those of failed allocations. If put or get don't
-  have enough memory, then only the current operation fails. The broker calls remove again.
+  have enough memory, then only the current operation fails. The broker calls remove again, with
+  the same key. It gives up, and stops, if there still isn't enough memory after a few seconds.
 */
 interface PayloadStore:
   put key/int bytes/ByteArray -> none
@@ -54,7 +55,7 @@ class PayloadPool_:
     entries_[key] = [payload.size, references]
     failure := use-store_: store_.put key payload
     if failure:
-      entries_.remove key
+      retry-out-of-memory_: entries_.remove key
       throw (is-memory-error_ failure ? failure : StorageError failure)
     bytes += payload.size
     return key
@@ -92,14 +93,18 @@ class PayloadPool_:
 
   /** Must tolerate that an earlier call ran out of memory. */
   release_ key/int:
-    entry := entries_[key]
+    entry := entries_.get key
+    // Removing an entry can run out of memory after the entry is gone.
+    if not entry: return
     if entry[1] > 1:
       entry[1]--
       return
-    failure := remove_ key
-    if failure: throw (StorageError failure)
+    if entry[1] == 1:
+      failure := remove_ key
+      if failure: throw (StorageError failure)
+      entry[1] = 0
+      bytes -= entry[0]
     entries_.remove key
-    bytes -= entry[0]
 
   close:
     failure/any := null
