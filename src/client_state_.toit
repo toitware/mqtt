@@ -184,17 +184,18 @@ monitor ClientState_:
   If $operations is false, then only returns packets.
   If $publishes is false, then the broker doesn't accept any message with QoS 1 or 2 now. All
     other operations can overtake them, but messages stay in order.
+  If $has-older is true, then older messages than the ones in the queue still have to be sent again.
 
   Returns null at the $deadline, and when the client is stopping.
   A message is in the inbox when this method returns.
   */
-  next --deadline/int?=null --operations/bool=true --publishes/bool=true -> any:
+  next --deadline/int?=null --operations/bool=true --publishes/bool=true --has-older/bool=false -> any:
     if deadline == null:
-      await: stopping or has-event_ operations publishes
+      await: stopping or has-event_ operations publishes has-older
     else:
-      try-await --deadline=deadline: stopping or has-event_ operations publishes
-    if stopping or not has-event_ operations publishes: return null
-    ready := operations ? (ready-operation_ publishes) : null
+      try-await --deadline=deadline: stopping or has-event_ operations publishes has-older
+    if stopping or not has-event_ operations publishes has-older: return null
+    ready := operations ? (ready-operation_ publishes has-older) : null
     if ready and (prefer-operation_ or packets_.is-empty):
       prefer-operation_ = false
       return operations_.remove --at=ready
@@ -229,13 +230,13 @@ monitor ClientState_:
   forget-unreleased -> none:
     unreleased_.clear
 
-  has-event_ operations/bool publishes/bool -> bool:
-    return not packets_.is-empty or (operations and (ready-operation_ publishes) != null)
+  has-event_ operations/bool publishes/bool has-older/bool -> bool:
+    return not packets_.is-empty or (operations and (ready-operation_ publishes has-older) != null)
 
   /** The index of the first operation that can be sent, or null. See $next. */
-  ready-operation_ publishes/bool -> int?:
+  ready-operation_ publishes/bool has-older/bool -> int?:
     if publishes: return operations_.is-empty ? null : 0
-    is-first := true
+    is-first := not has-older
     operations_.size.repeat: | index/int |
       packet := (operations_[index] as Operation_).packet
       if packet is not PublishPacket: return index

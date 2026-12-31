@@ -90,7 +90,7 @@ receive-maximum-is-respected:
   receipts := List 4: scenario.client.publish "a" #[it]
   first := peer.receive as PublishPacket
   second := peer.receive as PublishPacket
-  // A ping shows that the client is still handling packets, but doesn't send more messages.
+  // The client still handles packets, but doesn't send more messages.
   peer.send (PublishPacket "b" #[] --qos=1 --retain=false --packet-id=9)
   expect peer.receive is PubAckPacket
   peer.send (PubAckPacket --packet-id=second.packet-id)
@@ -510,6 +510,22 @@ released-messages-count-after-reconnecting:
   third := replacement.receive as PublishPacket
   expect-equals #[2] third.payload
 
+/** Messages stay in order, even if the ones that must be sent again have to wait. */
+qos-0-waits-for-older-messages:
+  scenario := Scenario --connections=2
+  defer: scenario.close
+  scenario.accept --properties={Properties.RECEIVE-MAXIMUM: 2}
+  2.repeat: scenario.client.publish "a" #[it]
+  2.repeat: scenario.peer.receive
+  scenario.peer.close
+  second/Peer := scenario.peers[1]
+  second.accept --session-present --properties=(Properties.from-map {Properties.RECEIVE-MAXIMUM: 1})
+  first := second.receive as PublishPacket
+  scenario.client.publish "a" #[2] --qos=0
+  sleep --ms=20
+  second.send (PubAckPacket --packet-id=first.packet-id)
+  [1, 2].do: expect-equals #[it] (second.receive as PublishPacket).payload
+
 main:
   with-timeout --ms=10_000:
     messages-have-properties
@@ -532,6 +548,7 @@ main:
     violations-are-reported
     will-has-properties
     topic-aliases
+    qos-0-waits-for-older-messages
     slow-authentication-runs-into-the-timeout
     authentication-exchange
     other-operations-overtake-waiting-messages

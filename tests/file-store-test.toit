@@ -112,7 +112,37 @@ removing-a-file-is-repeated:
   expect-equals 0 pool.bytes
   expect-equals 0 cached.cached-bytes
 
+class SlowStore extends MemoryPayloadStore:
+  failure/string? := null
+  put key/int bytes/ByteArray -> none:
+    sleep --ms=20
+    if failure: throw failure
+    super key bytes
+  remove key/int -> none:
+    super key
+    sleep --ms=20
+    // Only once.
+    if failure:
+      failure = null
+      throw "OUT_OF_MEMORY"
+
+/** The application gives up while the store is busy. That must not hide a failure. */
+slow-store-with-a-timeout:
+  store := SlowStore
+  broker := Broker MemoryListener --store=store
+  broker.start
+  broker.publish "a" #[1, 2, 3] --retain
+  store.failure = "OUT_OF_MEMORY"
+  catch: with-timeout --ms=5: broker.publish "a" #[] --retain
+  expect-equals 0 broker.stats["retained"]
+  expect-equals 0 broker.stats["payload-bytes"]
+  store.failure = "SD_REMOVED"
+  catch: with-timeout --ms=5: broker.publish "a" #[1] --retain
+  expect broker.stats["failure"] is StorageError
+  broker.close
+
 main:
+  slow-store-with-a-timeout
   removing-is-repeated
   removing-a-file-is-repeated
   low-memory-disables-cache

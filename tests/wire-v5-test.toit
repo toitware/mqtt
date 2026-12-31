@@ -197,6 +197,7 @@ test-properties:
   expect-equals 64 received.user-properties.size
 
   expect-not-null (catch: Properties --expiry=(Duration --ms=1_500))
+  expect-equals "INVALID_ARGUMENT" (catch: Properties --user-properties=["x"])
   expect-not-null (catch: Properties --expiry=(Duration --s=-1))
 
 test-limits:

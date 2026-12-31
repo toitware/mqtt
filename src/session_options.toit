@@ -32,12 +32,12 @@ class SessionOptions:
     lower, then the server detects disconnects faster, but the client needs to send
     more messages.
   If $keep-alive is set to 0, the broker does not disconnect due to inactivity, and
-    the client won't send any ping requests. It must be a whole number of seconds.
+    the client won't send any ping requests. It must be a whole number of seconds, and at most 65535.
 
   When provided, the $last-will configuration is used to send when the client
     disconnects ungracefully.
 
-  The $max-pending parameter bounds all accepted operations, including queued
+  The $max-pending parameter (1 to 65000) bounds all accepted operations, including queued
     publishes, subscriptions, and unsubscriptions. Admission blocks until an
     operation completes or the client closes. Don't exceed the number of unacknowledged
     messages that an MQTT 3.1.1 broker accepts, since it can't tell the client and might drop

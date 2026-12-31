@@ -161,11 +161,16 @@ class Broker:
   expire-sessions --now/int=Time.monotonic-us:
     guard-storage_: state_.expire now
 
-  /** Stops the broker if the $block fails because of the storage. */
+  /**
+  Stops the broker if the $block fails because of the storage.
+
+  Deadlines and cancelations of the application must not interrupt the changes. They don't wait
+    for anything but the storage.
+  */
   guard-storage_ [block] -> none:
     defer: | is-exception exception |
       if is-exception and exception.value is StorageError: stop_ --reason=exception.value
-    block.call
+    critical-do --no-respect-deadline: block.call
 
   stop_ --reason=null:
     clients := tasks_.stop --reason=reason

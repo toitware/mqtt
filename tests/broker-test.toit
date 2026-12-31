@@ -380,8 +380,38 @@ retained-messages-can-be-replaced:
   expect-equals 0 broker.stats["payload-bytes"]
   broker.close
 
+class BreakingLink implements Link:
+  wrapped/Link
+  is-broken := false
+  constructor .wrapped:
+  read -> ByteArray?: return wrapped.read
+  write bytes/ByteArray -> int:
+    if is-broken: throw "BROKEN"
+    return wrapped.write bytes
+  close -> none: wrapped.close
+
+/** A message for a client that is just disconnecting isn't a failure. */
+disconnect-while-writing-fails:
+  listener := MemoryListener
+  broker := Broker listener
+  broker.start
+  peer := Peer
+  link := BreakingLink peer.client-link
+  listener.add link
+  send-connect peer "a" --clean
+  expect peer.receive is ConnAckPacket
+  subscribe peer "x"
+  link.is-broken = true
+  broker.publish "x" #[1] --qos=0
+  peer.send DisconnectPacket
+  expect-null peer.receive
+  sleep --ms=10
+  expect-equals 0 broker.stats["client-errors"]
+  broker.close
+
 main:
   with-timeout --ms=5_000:
+    disconnect-while-writing-fails
     bounded-offline-delivery
     only-working-subscribers-stop-publishers
     idle-subscriber-stops-publishers

@@ -67,11 +67,16 @@ class PayloadPool_:
     application must not interrupt it, because then nobody would know what the store contains.
   */
   static use-store_ [block] -> any:
-    return catch: critical-do --no-respect-deadline: block.call
+    result/any := null
+    // `catch` throws if the deadline has passed. So it must be inside.
+    critical-do --no-respect-deadline: result = catch: block.call
+    return result
 
   /** Removes the payload from the store. Returns the exception, or null. */
   remove_ key/int -> any:
-    return retry-out-of-memory_: critical-do --no-respect-deadline: store_.remove key
+    result/any := null
+    critical-do --no-respect-deadline: result = retry-out-of-memory_: store_.remove key
+    return result
 
   /** The number of references to the payload with this $key. */
   references key/int -> int: return entries_[key][1]
@@ -88,7 +93,8 @@ class PayloadPool_:
 
   release key/int:
     // Nobody else releases this reference later.
-    failure := retry-out-of-memory_: release_ key
+    failure/any := null
+    critical-do --no-respect-deadline: failure = retry-out-of-memory_: release_ key
     if failure: throw failure
 
   /** Must tolerate that an earlier call ran out of memory. */

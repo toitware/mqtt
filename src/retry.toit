@@ -11,6 +11,17 @@ class RetryPolicy:
   maximum-delay/Duration
   stable-after/Duration
 
+  /**
+  Constructs a policy.
+
+  The client gives up after $attempts retries without success, so after one more connection attempt
+    than that. If it is -1, then the client never gives up.
+  The client waits $initial-delay before the first retry, and then twice as long each time, but at
+    most $maximum-delay.
+  Starts from the beginning, with the number of attempts and with the delay, if a connection lasted
+    at least $stable-after.
+  Only failures of the connection are retried. Others, like a wrong password, end the client.
+  */
   constructor --.attempts=-1
       --.initial-delay=(Duration --s=1)
       --.maximum-delay=(Duration --s=30)

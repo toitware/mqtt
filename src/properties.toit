@@ -146,7 +146,9 @@ class Properties:
     if content-type: values_[CONTENT-TYPE] = content-type
     if response-topic: values_[RESPONSE-TOPIC] = response-topic
     if correlation-data: values_[CORRELATION-DATA] = correlation-data.copy
-    if not user-properties.is-empty: values_[USER-PROPERTY] = user-properties.copy
+    if not user-properties.is-empty:
+      check-type_ USER-PROPERTY user-properties
+      values_[USER-PROPERTY] = user-properties.copy
 
   /**
   Constructs properties with copies of the given values. Values that are null are ignored.

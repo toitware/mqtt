@@ -116,7 +116,13 @@ class TcpListener implements Listener:
         // The broker often sends a small packet right after an acknowledgment. If this fails, then
         // the connection is probably already gone, and the first read notices that.
         catch: socket.no-delay = true
-        return SocketLink socket
+        link/Link? := null
+        try:
+          link = SocketLink socket
+          return link
+        finally:
+          // Without memory for the link, nobody else would close the socket.
+          if not link: critical-do --no-respect-deadline: retry-out-of-memory_: socket.close
     return null
   close -> none:
     closed_ = true

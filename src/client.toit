@@ -100,7 +100,7 @@ class Client:
   By default, the byte limits are 8 KB, but always large enough for the largest packet. The
     client also drops messages that are larger than $max-incoming-bytes.
 
-  The client can be subscribed to at most $max-subscriptions filters at the same time. The receipt of
+  The client can be subscribed to at most $max-subscriptions (1 to 256) filters at the same time. The receipt of
     another subscription fails with a $CapacityError.
 
   The $io-timeout limits opening a connection, the handshake with the broker, each write, and
@@ -500,6 +500,7 @@ class Client:
           --deadline=(keepalive.next-deadline --paused=state_.paused)
           --operations=(not unsent_)
           --publishes=(resend_.is-empty and in-flight_ < receive-maximum_)
+          --has-older=(not resend_.is-empty)
       if event is Operation_:
         unsent_ = event
       else if event is PacketEvent_:
