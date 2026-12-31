@@ -50,6 +50,28 @@ client-publishes:
   peers[2].send (PubCompPacket --packet-id=replay.packet-id)
   receipt.wait
 
+// The broker might have lost the message together with the session.
+client-publishes-again-after-losing-the-session:
+  peers := List 2: Peer
+  client := start-client peers --clean
+  defer:
+    client.close --force
+    client.wait-closed
+  peers[0].accept
+  receipt := client.publish "a" #[1] --qos=2
+  original := peers[0].receive as PublishPacket
+  peers[0].send (PubRecPacket --packet-id=original.packet-id)
+  expect peers[0].receive is PubRelPacket
+  peers[0].close
+  peers[1].accept
+  replay := peers[1].receive as PublishPacket
+  expect-equals #[1] replay.payload
+  peers[1].send (PubRecPacket --packet-id=replay.packet-id)
+  expect peers[1].receive is PubRelPacket
+  expect-not receipt.is-complete
+  peers[1].send (PubCompPacket --packet-id=replay.packet-id)
+  receipt.wait
+
 client-receives:
   peers := List 3: Peer
   client := start-client peers
@@ -189,6 +211,7 @@ connect-refused:
 main:
   with-timeout --ms=10_000:
     client-publishes
+    client-publishes-again-after-losing-the-session
     client-receives
     broker-receives
     broker-sends

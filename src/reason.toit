@@ -61,6 +61,7 @@ class ReasonCode:
   static from-failure failure/any -> int:
     if failure is ViolationError: return failure.code
     if failure is IdentifierError: return CLIENT-ID-NOT-VALID
+    if failure is MalformedError: return MALFORMED-PACKET
     if failure is ProtocolError: return PROTOCOL-ERROR
     if failure is CapacityError: return failure.cause == "packet bytes" ? PACKET-TOO-LARGE : QUOTA-EXCEEDED
     return UNSPECIFIED

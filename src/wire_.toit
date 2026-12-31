@@ -69,35 +69,36 @@ class Wire:
       header-size++
       size |= (byte & 0x7f) << (7 * index)
       if byte & 0x80 == 0:
-        if index > 0 and byte == 0: throw (ProtocolError "non-minimal length")
+        if index > 0 and byte == 0: throw (MalformedError "non-minimal length")
         terminated = true
         break
-    if not terminated: throw (ProtocolError "remaining length exceeds four bytes")
+    if not terminated: throw (MalformedError "remaining length exceeds four bytes")
     kind := first >> 4
     if size + header-size > max-packet-size:
       if skips-large-messages and kind == PublishPacket.TYPE: return skip-message_ reader size --flags=(first & 15)
       throw (CapacityError "packet bytes")
     if expected-kind and kind != expected-kind: throw (ProtocolError "expected packet kind $expected-kind")
     flags := first & 15
-    if kind != PublishPacket.TYPE and flags != (fixed-flags_ kind): throw (ProtocolError "reserved flags")
+    if kind != PublishPacket.TYPE and flags != (fixed-flags_ kind): throw (MalformedError "reserved flags")
     // Even a malformed body can't consume bytes of the next frame.
     body := Bytes (read-body_ reader size)
     result/Packet? := null
     failure := catch --unwind=(: it is MqttError or is-memory-error_ it):
       result = decode_ kind flags body
-      if not body.is-empty: throw "trailing packet bytes"
+      if not body.is-empty: throw (MalformedError "trailing packet bytes")
       validate_ result
+    if failure == "ILLEGAL_UTF_8": throw (MalformedError failure)
     if failure: throw (ProtocolError failure)
     return result
 
   /** Skips the $size bytes of a message, without keeping them in memory. */
   skip-message_ reader/io.Reader size/int --flags/int -> SkippedMessagePacket:
     qos := (flags >> 1) & 3
-    if qos == 3: throw (ProtocolError "invalid QoS")
+    if qos == 3: throw (MalformedError "invalid QoS")
     id-size := qos > 0 ? 2 : 0
     topic-size := size >= 2 ? reader.big-endian.read-uint16 : 0
     payload-size := size - 2 - topic-size - id-size
-    if payload-size < 0: throw (ProtocolError "truncated message")
+    if payload-size < 0: throw (MalformedError "truncated message")
     reader.skip topic-size
     id := qos > 0 ? reader.big-endian.read-uint16 : null
     if id == 0: throw (ProtocolError "invalid packet identifier")
@@ -251,7 +252,7 @@ class Wire:
           --retain=(flags & 0b0010_0000 != 0)
           --properties=will-properties
     username := flags & 0b1000_0000 != 0 ? body.text : null
-    password := flags & 0b0100_0000 != 0 ? body.text : null
+    password := flags & 0b0100_0000 != 0 ? (decode-password_ body.data) : null
     return ConnectPacket client-id
         --clean-session=(flags & 0b0000_0010 != 0)
         --username=username
@@ -259,6 +260,10 @@ class Wire:
         --keep-alive=keep-alive
         --last-will=will
         --properties=properties
+
+  static decode-password_ data/ByteArray -> io.Data:
+    catch --unwind=(: is-memory-error_ it): return data.to-string
+    return data
 
   /** Encodes everything after the fixed header. */
   encode_ packet/Packet buffer/io.Buffer -> none:
@@ -317,7 +322,7 @@ class Wire:
       p := packet as ConnectPacket
       validate-credentials_ p
       if p.username: validate-string p.username --allow-empty
-      if p.password and p.password.size > 0xffff: throw "password too long"
+      if p.password and p.password.byte-size > 0xffff: throw "password too long"
       if p.last-will:
         validate-topic p.last-will.topic
         validate-qos_ p.last-will.qos
@@ -332,6 +337,7 @@ class Wire:
       validate-qos_ p.qos
       if p.qos == 0 and p.duplicate: throw "duplicate qos zero"
       if p.qos > 0: validate-id_ p.packet-id
+      else if p.packet-id: throw "packet id without acknowledgment"
     else if packet is SubscribePacket:
       p := packet as SubscribePacket
       validate-id_ p.packet-id

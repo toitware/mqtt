@@ -110,6 +110,15 @@ test-malformed:
   ].do: | bytes/ByteArray |
     expect (catch: decode bytes) is ProtocolError
 
+  // These can't be decoded at all.
+  [
+    #[0x30, 4, 0, 1, 't', 1],
+    #[0x30, 4, 0, 1, 0xff, 0],
+    #[0x60, 2, 0, 1],
+    #[0xd0, 1, 0],
+  ].do: | bytes/ByteArray |
+    expect-equals ReasonCode.MALFORMED-PACKET (ReasonCode.from-failure (catch: decode bytes))
+
   // These have their own reason codes.
   failure := catch: decode #[0x30, 6, 0, 0, 3, 0x23, 0, 1]
   expect failure is ProtocolError
@@ -163,6 +172,15 @@ test-properties:
   65.repeat: filters += #[0, 1, 'f', 0]
   expect (catch: decode #[0x82, 0x87, 2, 0, 1, 0] + filters) is ProtocolError
   expect-equals 64 ((decode #[0x82, 0x83, 2, 0, 1, 0] + filters[4..]) as SubscribePacket).topics.size
+
+  // Numbers must fit into their representation.
+  [
+    {Properties.TOPIC-ALIAS: 0x1_0000},
+    {Properties.MESSAGE-EXPIRY: 0x1_0000_0000},
+    {Properties.MESSAGE-EXPIRY: -1},
+    {Properties.SUBSCRIPTION-ID: 0x1000_0000},
+  ].do: | values/Map |
+    expect-not-null (catch: (Properties.from-map values).validate --kind=PublishPacket.TYPE)
 
   secret := Properties.from-map {Properties.AUTHENTICATION-DATA: #[0xaa], Properties.AUTHENTICATION-METHOD: "x"}
   expect-equals "{$Properties.AUTHENTICATION-METHOD: x}" secret.stringify

@@ -6,13 +6,13 @@ subscriber deliveries, and an owner's will. The broker releases the key only whe
 the last reference is gone. It checks every recipient's capacity before admitting
 a publish and acknowledges QoS 1 only after admission succeeds.
 
-`BrokerLimits` bounds active connections, persistent sessions, filters and filter
+`BrokerLimits` bounds active connections (and one more that waits for its CONNECT packet), persistent sessions, filters and filter
 bytes per session, deliveries per session, total deliveries, retained topics,
 stored payload bytes, encoded packet bytes, topic bytes, and client ID bytes.
 The properties of MQTT 5 messages are stored in front of the payload, and count as part of it.
 Zero-length payloads still consume delivery/retained/session slots. There is no
 unbounded offline queue. At capacity, subscriptions receive a failed SUBACK, new
-sessions are refused, or a publisher is disconnected without PUBACK. Clients that use
+connections and sessions are refused, or a publisher is disconnected without PUBACK. Clients that use
 MQTT 5 stay connected, and get a PUBACK or PUBREC with an error instead. A publisher can
 then send the message again, when the subscribers have taken some of theirs. Wills that
 cannot be routed within capacity increment `stats["dropped-wills"]`. A message that a

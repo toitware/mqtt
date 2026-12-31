@@ -831,6 +831,24 @@ interrupted-end-of-session-is-finished-later:
   expect-not attached.resumed
   expect attached.session.subscriptions.is-empty
 
+// The session must not look connected, since it would then never expire.
+interrupted-connect-does-not-keep-the-session:
+  state := BrokerState_ BrokerLimits MemoryPayloadStore SharedSubscriptions
+  connection := PacketConnection_ (MemoryLink Pipe Pipe) (WireV5 --max-packet-size=1000)
+      --write-timeout=(Duration --s=1)
+  request := : | receive-maximum |
+    ConnectPacket "x" --clean-session=false --username=null --password=null
+        --keep-alive=Duration.ZERO
+        --last-will=null
+        --properties=(Properties.from-map {Properties.SESSION-EXPIRY: 100, Properties.RECEIVE-MAXIMUM: receive-maximum})
+  attached := state.attach (request.call 1) connection 0
+  state.detach attached.session attached.generation 0 --graceful
+  // The wrong type stands for any failure near the end.
+  expect-not-null (catch: state.attach (request.call "invalid") connection 1)
+  expect-equals 1 state.stats["sessions"]
+  state.expire 101_000_000
+  expect-equals 0 state.stats["sessions"]
+
 main:
   with-timeout --ms=50_000:
     connack-has-the-limits
@@ -868,3 +886,4 @@ main:
     invalid-packets-of-clients
     interrupted-removal-leaks-nothing
     interrupted-end-of-session-is-finished-later
+    interrupted-connect-does-not-keep-the-session

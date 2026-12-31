@@ -2,6 +2,7 @@
 // Use of this source code is governed by an MIT-style license that can be
 // found in the LICENSE file.
 
+import io
 import .last-will
 
 /**
@@ -14,7 +15,7 @@ class SessionOptions:
   client-id     /string
   clean-session /bool
   username      /string?
-  password      /string?
+  password      /io.Data?
   keep-alive    /Duration
   last-will     /LastWill?
   max-pending   /int
@@ -24,6 +25,7 @@ class SessionOptions:
     otherwise use a stable, broker-unique UTF-8 identifier. Broker limits apply.
 
   If necessary, the $username/$password credentials can be used to authenticate.
+    The $password is a string or binary data.
 
   The $keep-alive informs the server of the maximum duration between two packets.
     The client automatically sends PINGREQ messages when necessary. If the value is
@@ -37,8 +39,9 @@ class SessionOptions:
 
   The $max-pending parameter bounds all accepted operations, including queued
     publishes, subscriptions, and unsubscriptions. Admission blocks until an
-    operation completes or the client closes. Separate byte limits are configured
-    on Client. Keepalive is a whole number of seconds; zero disables pings.
+    operation completes or the client closes. Don't exceed the number of unacknowledged
+    messages that an MQTT 3.1.1 broker accepts, since it can't tell the client and might drop
+    messages. Separate byte limits are configured on Client. Keepalive is a whole number of seconds; zero disables pings.
   */
   constructor
       --.client-id

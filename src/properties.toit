@@ -126,7 +126,8 @@ class Properties:
 
   If $is-text is true, then the payload is UTF-8 text.
   The $expiry is the time that the message is still useful for. It has whole seconds. The
-    broker drops the message if it can't deliver it in time.
+    broker drops the message if it can't deliver it in time. The time starts when the broker gets
+    the message, and doesn't include the time that the client had to wait for a connection.
   The $content-type describes the payload, usually with a MIME type.
   The receiver of a request should send the answer to the $response-topic, together with the
     $correlation-data of the request.
@@ -275,6 +276,12 @@ class Properties:
     representation := SPECIFICATION_[id][0]
     if representation == BYTE_:
       if not 0 <= value <= 1: throw "invalid value for property $id"
+    else if representation == UINT16_:
+      if not 0 <= value <= 0xffff: throw "invalid value for property $id"
+    else if representation == UINT32_:
+      if not 0 <= value <= MAX-UINT32: throw "invalid value for property $id"
+    else if representation == VARINT_:
+      if not 0 <= value <= MAX-VARINT: throw "invalid value for property $id"
     else if representation == STRING_:
       validate-string value --allow-empty
     else if representation == PAIR_:

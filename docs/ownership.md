@@ -76,7 +76,9 @@ policy at each resource limit.
 ## QoS 2
 
 Both ends of a QoS 2 handshake survive a reconnect. The sender's state is the packet it
-would send again: the PUBLISH, or after a PUBREC the PUBREL. The receiver remembers the
+would send again: the PUBLISH, or after a PUBREC the PUBREL. The client keeps the PUBLISH until
+the PUBCOMP, because a broker that lost the session might have lost the message as well. The
+client then sends it again, and prefers a duplicate to a lost message. The receiver remembers the
 identifiers of messages until their PUBREL, and answers a message with a known identifier
 without delivering it again. An identifier is added together with delivering the message, and
 both are undone if there isn't enough memory. The client and the broker limit how many

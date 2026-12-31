@@ -109,7 +109,7 @@ class SessionOptions extends v3.SessionOptions:
       --client-id/string
       --clean-session/bool=false
       --username/string?=null
-      --password/string?=null
+      --password/io.Data?=null
       --keep-alive/Duration=v3.SessionOptions.DEFAULT-KEEP-ALIVE
       --last-will/v3.LastWill?=null
       --max-pending/int=v3.SessionOptions.DEFAULT-MAX-PENDING
@@ -221,11 +221,16 @@ class Client extends v3.Client:
   /**
   Variant of $(super topic payload).
 
-  The $properties describe the message to its receivers.
+  The $properties describe the message to its receivers. They can be the ones of a received
+    message, but its subscription identifiers aren't sent.
   */
   publish topic/string payload/io.Data --qos/int=1 --retain/bool=false
       --properties/Properties?=null -> Receipt:
-    if properties: properties.validate --kind=PublishPacket.TYPE
+    if properties:
+      // These belong to a connection.
+      if properties[Properties.TOPIC-ALIAS]: throw "INVALID_ARGUMENT"
+      if properties[Properties.SUBSCRIPTION-ID]: properties = properties.with {Properties.SUBSCRIPTION-ID: null}
+      properties.validate --kind=PublishPacket.TYPE
     return submit-publish_ topic payload --qos=qos --retain=retain --properties=properties
 
   /**
@@ -258,8 +263,9 @@ class Client extends v3.Client:
 
   /** See $super. */
   receive -> Message?:
-    packet := receive-packet_
-    return packet and Message packet
+    check-started_
+    message := state_.receive: Message it
+    return message and message as Message
 
   /**
   Authenticates again, for example before a token expires. Doesn't interrupt the connection.
@@ -287,11 +293,10 @@ class Client extends v3.Client:
       Properties.AUTHENTICATION-DATA: data,
     }
 
-  handshake_ connection/PacketConnection_ request/ConnectPacket -> ConnAckPacket:
-    if authenticator_:
-      data := authenticate_: authenticator_.start
-      request.properties = request.properties.with (authentication-properties_ data)
-    return super connection request
+  prepare-handshake_ request/ConnectPacket -> none:
+    if not authenticator_: return
+    data := authenticate_: authenticator_.start
+    request.properties = request.properties.with (authentication-properties_ data)
 
   answer-handshake_ packet/Packet -> Packet:
     if packet is not AuthPacket: return super packet

@@ -16,11 +16,14 @@ import .support.peer
 connect listener/MemoryListener id/string --clean/bool=false --will/LastWill?=null -> Peer:
   peer := Peer
   listener.add peer.client-link
+  send-connect peer id --clean=clean --will=will
+  expect peer.receive is ConnAckPacket
+  return peer
+
+send-connect peer/Peer id/string --clean/bool=false --will/LastWill?=null -> none:
   peer.send (ConnectPacket id --clean-session=clean --username=null --password=null
       --keep-alive=Duration.ZERO
       --last-will=will)
-  expect peer.receive is ConnAckPacket
-  return peer
 
 subscribe peer/Peer filter/string:
   peer.send (SubscribePacket [TopicQos filter] --packet-id=1)
@@ -179,6 +182,7 @@ session-capacity-and-expiry:
   rejected.send (ConnectPacket "new" --clean-session=false --username=null --password=null
       --keep-alive=Duration.ZERO
       --last-will=null)
+  expect-equals ConnAckPacket.SERVER-UNAVAILABLE (rejected.receive as ConnAckPacket).return-code
   expect-null rejected.receive
   expect-equals 1 broker.stats["sessions"]
   broker.expire-sessions --now=(Time.monotonic-us + (Duration --h=2).in-us)
@@ -239,12 +243,36 @@ connection-and-subscription-limits:
   expect-equals [0x80] (peer.receive as SubAckPacket).qos
   rejected := Peer
   listener.add rejected.client-link
+  send-connect rejected "other"
+  expect-equals ConnAckPacket.SERVER-UNAVAILABLE (rejected.receive as ConnAckPacket).return-code
   expect-null rejected.receive
+  // Only one connection can wait for its CONNECT packet.
+  waiting := Peer
+  listener.add waiting.client-link
+  rejected = Peer
+  listener.add rejected.client-link
+  expect-null rejected.receive
+  waiting.close
   broker.publish "a" #[7]
   publish := peer.receive as PublishPacket
   expect-equals #[7] publish.payload
   peer.send (PubAckPacket --packet-id=publish.packet-id)
   barrier peer
+  broker.close
+  broker.wait-closed
+
+// Otherwise a client would have to wait until the broker notices that the old connection is gone.
+full-broker-lets-a-client-replace-its-connection:
+  listener := MemoryListener
+  broker := Broker listener --limits=(BrokerLimits --connections=2)
+  broker.start
+  old := connect listener "a"
+  connect listener "b"
+  3.repeat:
+    replacement := connect listener "a"
+    expect-null old.receive
+    barrier replacement
+    old = replacement
   broker.close
   broker.wait-closed
 
@@ -278,4 +306,5 @@ main:
     rejected-reconnect-keeps-session
     last-will-is-owned-and-released
     connection-and-subscription-limits
+    full-broker-lets-a-client-replace-its-connection
     replacement-connection-replays-unacknowledged-data

@@ -27,6 +27,14 @@ class Operation_:
   Once the broker owns a message with QoS 2, this is the $PubRelPacket.
   */
   packet/Packet := ?
+  /**
+  What this operation has replaced, in case that it has to be undone.
+
+  The $PublishPacket of a message with QoS 2 whose $packet is a $PubRelPacket: a broker that
+    lost the session might also have lost the message. Or the earlier $SubscribePacket for
+    the same filter, which is still valid if the broker rejects this operation.
+  */
+  replaced/Packet? := null
   /** Whether the packet was given an identifier, and might have been written. */
   registered/bool := false
   /** Whether this message counts as unacknowledged for the broker of the current connection. */
@@ -242,15 +250,18 @@ monitor ClientState_:
       active_.remove operation
       bytes_ -= operation.bytes
 
-  receive -> PublishPacket?:
+  /** Returns what the $convert block makes of the next message. If it throws, then nothing is lost. */
+  receive [convert] -> Message?:
     await: terminal_ or not incoming_.is-empty
     if not incoming_.is-empty:
-      message/PublishPacket := incoming_.remove-first
+      message/PublishPacket := incoming_.first
+      result/Message := convert.call message
+      incoming_.remove-first
       incoming-count_--
       incoming-bytes_ -= message.content-size
       stalled_ = false
       if paused: last-progress = Time.monotonic-us
-      return message
+      return result
     if failure_: throw failure_
     return null
 

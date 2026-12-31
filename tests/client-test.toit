@@ -106,6 +106,32 @@ wrong-ack-fails-every-observer:
   expect-identical failure (catch: client.receive)
   expect-identical failure (catch: client.wait-closed)
 
+// The broker still has the earlier subscription.
+rejected-change-keeps-the-subscription:
+  first := Peer
+  second := Peer
+  connector := ScriptConnector
+  connector.links.add first.client-link
+  connector.links.add second.client-link
+  client := Client --connector=connector
+      --options=(SessionOptions --client-id="test" --clean-session --keep-alive=Duration.ZERO)
+      --retry=(RetryPolicy --initial-delay=Duration.ZERO --maximum-delay=Duration.ZERO)
+  client.start
+  first.accept
+  subscribe := : | qos/int answer/int |
+    receipt := client.subscribe "a" --max-qos=qos
+    sent := first.receive as SubscribePacket
+    first.send (SubAckPacket --packet-id=sent.packet-id --qos=[answer])
+    catch: receipt.wait
+  subscribe.call 1 1
+  subscribe.call 2 0x80
+  first.close
+  second.accept
+  restored := second.receive as SubscribePacket
+  expect-equals "a" restored.topics.first.topic
+  expect-equals 1 restored.topics.first.max-qos
+  client.close --force
+
 subscription-rejection-is-local:
   peer := Peer
   connector := ScriptConnector
@@ -162,5 +188,6 @@ main:
     close-wakes-producers-and-receivers
     wrong-ack-fails-every-observer
     subscription-rejection-is-local
+    rejected-change-keeps-the-subscription
     partial-payload-is-not-delivered
     close-before-start

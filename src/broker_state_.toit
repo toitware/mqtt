@@ -15,6 +15,12 @@ import .topics
 
 /** Explicit limits for an embedded broker. All counts include offline state. */
 class BrokerLimits:
+  /**
+  The number of connected clients.
+
+  In addition, one more connection can wait for its CONNECT packet. So a client whose old
+    connection is broken can replace it, even if there are no others left.
+  */
   connections/int
   sessions/int
   subscriptions/int
@@ -193,6 +199,10 @@ monitor BrokerState_:
         id = "anonymous-$Uuid.random"
         if not sessions_.contains id: break
     session/BrokerSession_? := sessions_.get id
+    if not (session and session.connection):
+      connected := 0
+      sessions_.do --values: if it.connection: connected++
+      if connected >= limits_.connections: throw (CapacityError "connections")
     if session and session.owner != owner: throw (IdentifierError "used by someone else")
     // A session that isn't kept ends with its connection.
     resumed := session != null and not request.clean-session and session.expiry-us > 0
@@ -215,15 +225,17 @@ monitor BrokerState_:
     defer: | is-exception _ |
       if is-exception:
         finish-will_ session now --no-publish
+        session.connection = null
         if created: discard_ session
     if request.last-will: store-will_ session request.last-will now
-    session.connection = connection
     session.progress-at = now
     session.expiry-us = requested-expiry-us_ request
     session.receive-maximum = 0xffff
     if request.properties:
       session.receive-maximum = request.properties[Properties.RECEIVE-MAXIMUM] or 0xffff
-    return Attachment_ session (++session.generation) --resumed=resumed
+    result := Attachment_ session (++session.generation) --resumed=resumed
+    session.connection = connection
+    return result
 
   /** MQTT 3.1.1 clients don't choose a time; their sessions are either kept or not. */
   requested-expiry-us_ request/ConnectPacket -> int:

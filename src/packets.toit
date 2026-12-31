@@ -2,6 +2,7 @@
 // Use of this source code is governed by an MIT-style license that can be
 // found in the LICENSE file.
 
+import io
 import .last-will
 import .properties
 import .topic-qos
@@ -40,7 +41,8 @@ class ConnectPacket extends Packet:
   client-id /string
   clean-session /bool
   username /string?
-  password /string?
+  /** A string, or a byte array if the password isn't valid UTF-8. */
+  password /io.Data?
   keep-alive /Duration
   /** The broker removes the will from the packet when it is part of the session. */
   last-will /LastWill? := ?

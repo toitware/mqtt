@@ -15,6 +15,11 @@ class ProtocolError extends MqttError:
   constructor cause:
     super "PROTOCOL_ERROR" --cause=cause
 
+/** A packet that can't be decoded. */
+class MalformedError extends ProtocolError:
+  constructor cause:
+    super cause
+
 /** The first packet of a client asks for a version that the broker doesn't support. */
 class UnsupportedVersionError extends ProtocolError:
   constructor level/int:

@@ -89,8 +89,30 @@ broken-log:
   broker.close
   broker.wait-closed
 
+/** A log that is slow. The application can close the client in the meantime. */
+class SlowTarget implements logging.Target:
+  log level/int message/string names/List? keys/List? values/List? -> none:
+    if level >= logging.WARN-LEVEL: sleep --ms=50
+
+close-while-logging:
+  peer := Peer
+  connector := ScriptConnector
+  connector.links.add peer.client-link
+  client := mqtt.Client --connector=connector
+      --options=(mqtt.SessionOptions --client-id="x" --clean-session)
+      --logger=(logging.Logger logging.DEBUG-LEVEL SlowTarget)
+  client.start
+  peer.accept
+  client.wait-connected
+  peer.close
+  sleep --ms=20
+  with-timeout --ms=1_000: client.close
+  client.wait-closed
+  expect-equals 1 connector.attempts
+
 main:
   with-timeout --ms=5_000:
     client-and-broker
     clients-can-not-forge-lines
     broken-log
+    close-while-logging

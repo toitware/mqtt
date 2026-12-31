@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 import io
+import .errors
 
 /** The largest value of a variable byte integer. */
 MAX-VARINT ::= 0xfff_ffff
@@ -40,7 +41,7 @@ class Bytes:
 
   /** Returns a view on the next $size bytes. */
   read size/int -> ByteArray:
-    if size > remaining: throw "truncated packet"
+    if size > remaining: throw (MalformedError "truncated packet")
     start := offset_
     offset_ += size
     return bytes_[start..offset_]
@@ -62,6 +63,6 @@ class Bytes:
       byte := uint8
       result |= (byte & 0x7f) << (7 * index)
       if byte & 0x80 == 0:
-        if index > 0 and byte == 0: throw "non-minimal length"
+        if index > 0 and byte == 0: throw (MalformedError "non-minimal length")
         return result
-    throw "variable byte integer exceeds four bytes"
+    throw (MalformedError "variable byte integer exceeds four bytes")

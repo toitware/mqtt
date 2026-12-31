@@ -123,11 +123,19 @@ main:
         --last-will=null,
     PublishPacket "a/+" #[] --qos=0 --retain=false --packet-id=null,
     PublishPacket "a" #[] --qos=1 --retain=false --packet-id=0,
+    PublishPacket "a" #[] --qos=0 --retain=false --packet-id=1,
     SubscribePacket [TopicQos "a#"] --packet-id=1,
     UnsubscribePacket [] --packet-id=1,
   ].do: | packet/Packet |
     encode-failure := catch: large.encode packet
     expect encode-failure is ProtocolError
+
+  // A password is binary data, but usually a string.
+  ["secret", #[0xff, 0xfe]].do: | password |
+    connect := ConnectPacket "client" --clean-session --username="user" --password=password
+        --keep-alive=Duration.ZERO
+        --last-will=null
+    expect-equals password ((wire.read (Fragments (wire.encode connect))) as ConnectPacket).password
 
   // Compare the matcher with a simple one, for all short filters and topics.
   filters := (all-strings ["a", "b", "/", "+", "#", "\$"] 3).filter: | filter/string |

@@ -213,7 +213,8 @@ class Client:
   The payload is copied on admission. For QoS 1 and 2 the returned receipt completes when
     the broker has acknowledged the message; for QoS 0 it completes after the write.
     Reconnection may duplicate QoS 1 delivery, but not QoS 2 as long as the broker keeps the
-    session. Timing out on the receipt does not cancel that delivery.
+    session. If the broker loses it, then the client sends all messages again that aren't
+    completed. Timing out on the receipt does not cancel that delivery.
   */
   publish topic/string payload/io.Data --qos/int=1 --retain/bool=false -> Receipt:
     return submit-publish_ topic payload --qos=qos --retain=retain
@@ -231,7 +232,12 @@ class Client:
           --properties=properties
       Operation_ packet size
 
-  /** Subscribes to a filter; the receipt returns its granted QoS or throws. */
+  /**
+  Subscribes to a filter; the receipt returns its granted QoS or throws.
+
+  The client subscribes again if the broker loses the session. If the broker rejects that, then
+    the client fails, since the application would otherwise wait for messages that never come.
+  */
   subscribe filter/string --max-qos/int=1 -> Receipt:
     return submit-subscribe_ (TopicQos filter --max-qos=max-qos)
 
@@ -286,12 +292,8 @@ class Client:
   Several tasks can receive at the same time. Each message goes to one of them.
   */
   receive -> Message?:
-    packet := receive-packet_
-    return packet and Message packet
-
-  receive-packet_ -> PublishPacket?:
     check-started_
-    return state_.receive
+    return state_.receive: Message it
 
   check-started_:
     if not started_: throw "NOT_STARTED"
@@ -319,6 +321,9 @@ class Client:
     if code == ConnAckPacket.SERVER-UNAVAILABLE: throw (ConnectionError "SERVER_UNAVAILABLE" code)
     if code != 0: throw (MqttError "CONNECTION_REFUSED" --cause=code)
     return options_.keep-alive
+
+  /** Completes the $request. The I/O timeout includes the time for this method. */
+  prepare-handshake_ request/ConnectPacket -> none:
 
   /** Returns the answer to a $packet that the broker sent instead of CONNACK. */
   answer-handshake_ packet/Packet -> Packet:
@@ -421,6 +426,7 @@ class Client:
     response/Packet? := null
     failure := catch --unwind=(: it is MqttError):
       with-timeout timeout_:
+        prepare-handshake_ request
         connection.write request
         response = connection.read
         while response and response is not ConnAckPacket:
@@ -530,8 +536,11 @@ class Client:
           unsent_ = null
           throw write-failure
         return
-      if packet is SubscribePacket and not operation.registered: remember-subscription_ (packet as SubscribePacket)
-      if packet is UnsubscribePacket: subscriptions_.remove (packet as UnsubscribePacket).topics.first
+      if packet is SubscribePacket and not operation.registered: remember-subscription_ operation
+      if packet is UnsubscribePacket:
+        filter := (packet as UnsubscribePacket).topics.first
+        if subscriptions_.contains filter: operation.replaced = subscriptions_[filter]
+        subscriptions_.remove filter
       if not operation.registered: register_ operation
       connection.write packet
       if packet is PublishPacket:
@@ -540,7 +549,7 @@ class Client:
     if failure:
       state_.complete operation --failure=failure
       if operation.registered: pending_.remove packet.packet-id
-      if packet is SubscribePacket: forget-subscription_ (packet as SubscribePacket)
+      if packet is SubscribePacket: forget-subscription_ operation
       if operation.internal: throw failure
 
   static is-rejected_ failure/any -> bool:
@@ -561,16 +570,26 @@ class Client:
     // If the write fails, then the operation is sent again because it's in $pending_.
     if identical operation unsent_: unsent_ = null
 
-  remember-subscription_ packet/SubscribePacket -> none:
+  remember-subscription_ operation/Operation_ -> none:
+    packet := operation.packet as SubscribePacket
     filter := packet.topics.first.topic
-    if not subscriptions_.contains filter and subscriptions_.size >= max-subscriptions_:
-      throw (CapacityError "subscriptions")
+    current/SubscribePacket? := subscriptions_.get filter
+    if not current and subscriptions_.size >= max-subscriptions_: throw (CapacityError "subscriptions")
+    // This can be the second attempt.
+    if not identical current packet: operation.replaced = current
     subscriptions_[filter] = packet
 
-  /** Doesn't subscribe again after reconnecting, unless there is a newer request. */
-  forget-subscription_ packet/SubscribePacket -> none:
+  /**
+  Doesn't subscribe again after reconnecting, unless there is a newer request.
+
+  The broker still has the earlier subscription for the same filter.
+  */
+  forget-subscription_ operation/Operation_ -> none:
+    packet := operation.packet as SubscribePacket
     filter := packet.topics.first.topic
-    if identical packet (subscriptions_.get filter): subscriptions_.remove filter
+    if not identical packet (subscriptions_.get filter): return
+    if operation.replaced: subscriptions_[filter] = operation.replaced
+    else: subscriptions_.remove filter
 
   /** Collects everything that the broker of a new connection doesn't know yet. */
   prepare-session_ --had-session/bool -> none:
@@ -578,6 +597,10 @@ class Client:
     resend_.clear
     changing := {}
     pending_.do --values: | operation/Operation_ |
+      if not had-session:
+        if operation.packet is PubRelPacket: operation.packet = operation.replaced
+        // The new session has no earlier subscriptions either.
+        operation.replaced = null
       packet := operation.packet
       operation.in-flight = false
       if packet is SubscribePacket: changing.add (packet as SubscribePacket).topics.first.topic
@@ -640,7 +663,8 @@ class Client:
       if is-failure_ code:
         failure = rejection_ "PUBLISH_REJECTED" --code=code --acknowledgment=packet --topic=publish.topic
       else if publish.qos == 2:
-        // The broker owns the message now. From here on, sending it again would duplicate it.
+        // The broker owns the message now. Sending it again in the same session would duplicate it.
+        operation.replaced = publish
         operation.packet = PubRelPacket --packet-id=packet.packet-id
         connection.write operation.packet
         return true
@@ -659,7 +683,7 @@ class Client:
       if codes.size != 1: throw (ProtocolError "SUBACK count")
       result = codes.first
       if is-failure_ result:
-        forget-subscription_ subscription
+        forget-subscription_ operation
         failure = rejection_ "SUBSCRIPTION_REJECTED" --code=result --acknowledgment=packet
             --topic=requested.topic
         result = null
@@ -670,8 +694,10 @@ class Client:
       codes := (packet as UnsubAckPacket).reason-codes
       if codes.size > 1: throw (ProtocolError "UNSUBACK count")
       if not codes.is-empty and is-failure_ codes.first:
+        filter := (sent as UnsubscribePacket).topics.first
+        if operation.replaced and not subscriptions_.contains filter: subscriptions_[filter] = operation.replaced
         failure = rejection_ "UNSUBSCRIPTION_REJECTED" --code=codes.first --acknowledgment=packet
-            --topic=(sent as UnsubscribePacket).topics.first
+            --topic=filter
     // First, so that the client sends the operation again if there isn't enough memory.
     state_.complete operation --value=result --failure=failure
     if operation.in-flight: in-flight_--

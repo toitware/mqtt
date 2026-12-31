@@ -60,6 +60,27 @@ messages-have-properties:
   expect-equals "answers" message.properties.response-topic
   expect-equals [3, 4] message.subscription-ids
 
+// Applications can forward messages with their properties.
+properties-of-received-messages-can-be-sent:
+  scenario := Scenario
+  defer: scenario.close
+  peer := scenario.peer
+  scenario.accept
+  peer.send
+      PublishPacket "a" #[1] --qos=0 --retain=false --packet-id=null
+          --properties=(Properties.from-map {
+            Properties.CONTENT-TYPE: "text/plain",
+            Properties.SUBSCRIPTION-ID: [3],
+          })
+  message := scenario.client.receive
+  scenario.client.publish "b" message.payload --qos=0 --properties=message.properties
+  forwarded := peer.receive as PublishPacket
+  expect-equals "text/plain" forwarded.properties.content-type
+  expect-null forwarded.properties[Properties.SUBSCRIPTION-ID]
+  // Topic aliases are chosen by the client.
+  expect-equals "INVALID_ARGUMENT"
+      catch: scenario.client.publish "b" #[] --properties=(Properties.from-map {Properties.TOPIC-ALIAS: 1})
+
 // The broker chooses how many unacknowledged messages it accepts.
 receive-maximum-is-respected:
   scenario := Scenario --connections=2
@@ -121,6 +142,23 @@ rejections-have-a-reason:
   failure = catch: receipt.wait
   expect-equals ReasonCode.NOT-AUTHORIZED failure.code
   expect-equals "online" scenario.client.connection-state
+
+// The broker still has the subscription. So the client has to restore it.
+rejected-unsubscribe-keeps-the-subscription:
+  scenario := Scenario --connections=2
+  defer: scenario.close
+  peer := scenario.peer
+  scenario.accept
+  subscription := scenario.client.subscribe "a"
+  peer.send (SubAckPacket --packet-id=peer.receive.packet-id --qos=[1])
+  subscription.wait
+  receipt := scenario.client.unsubscribe "a"
+  peer.send
+      UnsubAckPacket --packet-id=peer.receive.packet-id --reason-codes=[ReasonCode.NOT-AUTHORIZED]
+  expect-equals ReasonCode.NOT-AUTHORIZED (catch: receipt.wait).code
+  peer.close
+  scenario.peers[1].accept
+  expect-equals "a" (scenario.peers[1].receive as SubscribePacket).topics.first.topic
 
 subscription-options-survive-a-lost-session:
   scenario := Scenario --connections=2
@@ -322,6 +360,22 @@ auth-properties data/ByteArray -> Properties:
     Properties.AUTHENTICATION-DATA: data,
   }
 
+class SlowAuthenticator extends TestAuthenticator:
+  start -> ByteArray?:
+    sleep --ms=5_000
+    return super
+
+slow-authentication-runs-into-the-timeout:
+  peer := Peer
+  connector := ScriptConnector
+  connector.links.add peer.client-link
+  client := mqtt.Client --connector=connector --io-timeout=(Duration --ms=20)
+      --options=(mqtt.SessionOptions --client-id="x" --authenticator=SlowAuthenticator)
+      --retry=(mqtt.RetryPolicy --attempts=0)
+  client.start
+  failure := catch: with-timeout --ms=1_000: client.wait-closed
+  expect-equals "HANDSHAKE_FAILED" failure.kind
+
 authentication-exchange:
   authenticator := TestAuthenticator
   options := mqtt.SessionOptions --client-id="x" --keep-alive=Duration.ZERO --authenticator=authenticator
@@ -433,8 +487,10 @@ invalid-shared-filter-only-fails-the-caller:
 main:
   with-timeout --ms=10_000:
     messages-have-properties
+    properties-of-received-messages-can-be-sent
     receive-maximum-is-respected
     rejections-have-a-reason
+    rejected-unsubscribe-keeps-the-subscription
     subscription-options-survive-a-lost-session
     temporary-disconnect-is-retried
     taken-over-session-ends-the-client
@@ -449,6 +505,7 @@ main:
     violations-are-reported
     will-has-properties
     topic-aliases
+    slow-authentication-runs-into-the-timeout
     authentication-exchange
     other-operations-overtake-waiting-messages
     rejected-message-with-qos-2
