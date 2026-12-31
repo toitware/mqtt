@@ -954,6 +954,8 @@ class FullClient:
 
     state_ = STATE-CONNECTING_
     reconnect_ --is-initial-connection
+    // Don't resurrect a client that another task just closed.
+    if is-closed: throw CLIENT-CLOSED-EXCEPTION
     state_ = STATE-CONNECTED_
 
   /**
@@ -1321,9 +1323,10 @@ class FullClient:
   */
   do-connected_ --allow-disconnected/bool=false [block]:
     if is-closed and not (allow-disconnected and state_ == STATE-DISCONNECTED_): throw CLIENT-CLOSED-EXCEPTION
-    while not Task.current.is-canceled:
+    while true:
       // Another task might be reconnecting. Wait for it to finish. Otherwise we could,
       // for example, read the response to its connect packet.
+      // This throws if the task was canceled, unless it is in a critical section.
       connecting_.do: null
 
       // If the connection is still alive, or if the manager doesn't want us to reconnect, let the
@@ -1406,6 +1409,9 @@ class FullClient:
             --disconnect = :
               connection_.write DisconnectPacket
 
+        // Without a result the strategy was closed, and there is no connection.
+        if had-session == null: throw CLIENT-CLOSED-EXCEPTION
+
         // If we are here, then the reconnection succeeded.
         // If we throw now, then we should go through the standard way of dealing with a disconnect.
         should-force-close = false
@@ -1437,12 +1443,14 @@ class FullClient:
             connection_.write packet
 
       finally: | is-exception exception |
-        if is-exception and should-force-close:
-          if is-initial-connection or not is-interrupted_:
+        if is-exception:
+          if is-initial-connection or (should-force-close and not is-interrupted_):
             give-up_ exception.value
           else:
             // Only this task doesn't want to wait any longer. Leave it to the other
             // tasks (at least the one that runs $handle) to connect.
+            // If we were already connected, then some subscriptions or pending messages
+            // might not have been sent. They are only sent again with a new connection.
             connection_.close --reason=exception.value
 
   /** Whether the client is allowed to connect again if the connection breaks. */
